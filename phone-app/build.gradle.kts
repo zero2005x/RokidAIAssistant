@@ -93,8 +93,8 @@ android {
         create("github") {
             dimension = "distribution"
             applicationId = "com.example.rokidphone"
-            versionCode = 5
-            versionName = "1.1.0"
+            versionCode = 6
+            versionName = "1.2.0"
             buildConfigField("boolean", "PLAY_DISTRIBUTION", "false")
             buildConfigField("String", "REPORT_ENDPOINT_URL", "\"$reportEndpointUrl\"")
             buildConfigField("String", "GEMINI_API_KEY", "\"$developerGeminiKey\"")
