@@ -108,4 +108,33 @@ class PhoneGlassesProtocolIntegrationTest {
         assertThat(resultParsed!!.type).isEqualTo(MessageType.PHOTO_ANALYSIS_RESULT)
         assertThat(resultParsed.payload).contains("cat")
     }
+
+    @Test
+    fun `streaming capability handshake gates incremental deltas and end marker`() {
+        val handshake = Message(
+            type = MessageType.DISPLAY_METRICS,
+            payload = GlassesDisplayMetrics(480, 640, 1.5f, 1.0f).toJson()
+        )
+        val parsedHandshake = Message.fromJson(handshake.toJson())!!
+        assertThat(GlassesDisplayMetrics.supportsTextStreaming(parsedHandshake.payload)).isTrue()
+
+        val frames = listOf(
+            Message.aiProcessing("Thinking..."),
+            Message.aiStreamDelta("stream-1", 0, "Hello "),
+            Message.aiStreamDelta("stream-1", 1, "wearer."),
+            Message.aiStreamEnd("stream-1", 2, "Hello wearer.")
+        ).map { Message.fromJson(it.toJson())!! }
+
+        assertThat(frames.map { it.type }).containsExactly(
+            MessageType.AI_PROCESSING,
+            MessageType.AI_STREAM_DELTA,
+            MessageType.AI_STREAM_DELTA,
+            MessageType.AI_STREAM_END
+        ).inOrder()
+        assertThat(AiStreamPayload.fromJson(frames[1].payload)?.text).isEqualTo("Hello ")
+        assertThat(AiStreamPayload.fromJson(frames[2].payload)?.text).isEqualTo("wearer.")
+        val end = AiStreamPayload.fromJson(frames[3].payload)!!
+        assertThat(end.seq).isEqualTo(2)
+        assertThat(end.text).isEqualTo("Hello wearer.")
+    }
 }

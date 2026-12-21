@@ -64,4 +64,30 @@ class AiServiceProviderTest {
             assertTrue(actual.message.orEmpty().contains("audio/mp4"))
         }
     }
+
+    @Test
+    fun `compatibility stream surfaces ChatErrorSource blank and Error-prefixed replies as Error events`() = runTest {
+        val errorSource = object : AiServiceProvider, ChatErrorSource {
+            override val provider = AiProvider.GEMINI
+            override val lastChatError = "Invalid API key (HTTP 401)"
+            override suspend fun chat(userMessage: String) = "An error occurred"
+            override suspend fun transcribe(pcmAudioData: ByteArray, languageCode: String): SpeechResult =
+                error("Unexpected")
+            override suspend fun analyzeImage(imageData: ByteArray, prompt: String): String =
+                error("Unexpected")
+            override fun clearHistory() = Unit
+        }
+        assertEquals(
+            listOf(AiStreamEvent.Error(ProviderErrorKind.UNKNOWN, "Invalid API key (HTTP 401)")),
+            errorSource.streamChat("hi").toList()
+        )
+        assertEquals(
+            listOf(AiStreamEvent.Error(ProviderErrorKind.UNKNOWN, "empty_response")),
+            service { "   " }.streamChat("hi").toList()
+        )
+        assertEquals(
+            listOf(AiStreamEvent.Error(ProviderErrorKind.UNKNOWN, "Error: upstream failure")),
+            service { "Error: upstream failure" }.streamChat("hi").toList()
+        )
+    }
 }

@@ -197,6 +197,20 @@ class GlassesViewModelTest {
     }
 
     @Test
+    fun `a streamed answer finalizes on AI_STREAM_END and ignores malformed stream payloads`() = scope.runTest {
+        receive(Message(type = MessageType.AI_PROCESSING, payload = "Thinking..."))
+        receive(Message.aiStreamDelta("s-1", 0, "Streamed "))
+        receive(Message(type = MessageType.AI_STREAM_END, payload = "{bad"))
+        assertThat(model.uiState.value.isProcessing).isTrue()
+
+        receive(Message.aiStreamEnd("s-1", 1, "Streamed answer."))
+
+        assertThat(model.uiState.value.isProcessing).isFalse()
+        assertThat(model.uiState.value.aiResponse).isEqualTo("Streamed answer.")
+        assertThat(model.uiState.value.displayText).isEqualTo("Streamed answer.")
+    }
+
+    @Test
     fun `a long answer is paginated and can be paged back and forth`() = scope.runTest {
         val answer = (1..60).joinToString(" ") { "word$it" }
 

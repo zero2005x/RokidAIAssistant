@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 package io.github.zero2005x.glassesaicompanion.service.ai
 
+import io.github.zero2005x.glassesaicompanion.ai.catalog.ProviderErrorKind
 import io.github.zero2005x.glassesaicompanion.data.AiProvider
 import io.github.zero2005x.glassesaicompanion.data.ApiSettings
 import io.github.zero2005x.glassesaicompanion.data.RoutingModel
 import io.github.zero2005x.glassesaicompanion.service.SpeechResult
 import io.github.zero2005x.glassesaicompanion.testutil.MockWebServerRule
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 import mockwebserver3.MockResponse
 import org.junit.Assert.assertEquals
@@ -145,6 +148,152 @@ class DecisionRouterTest {
         assertTrue(!DecisionRouter.isAllowedLayaUrl("https://user:pass@example.org"))
     }
 
+    @Test
+    fun streamReplyRoutesBeforeStreamingAndForwardsDeltasInOrder() = runBlocking {
+        serverRule.server.enqueue(MockResponse(body = decision("quality", 0.90, 0.85)))
+        val deltas = mutableListOf<String>()
+        var seenPrompt = ""
+        val router = DecisionRouter(
+            jevEndpoint = serverRule.server.url("/v1/systemone").toString(),
+            serviceFactory = { selected ->
+                StreamingFakeService(selected.aiProvider, listOf(
+                    AiStreamEvent.Thinking,
+                    AiStreamEvent.TextDelta("Step 1. "),
+                    AiStreamEvent.TextDelta(""),
+                    AiStreamEvent.TextDelta("Step 2."),
+                    AiStreamEvent.Completed("Step 1. Step 2.")
+                )) { seenPrompt = it }
+            }
+        )
+        val settings = ApiSettings(
+            aiProvider = AiProvider.GEMINI,
+            geminiApiKey = "primary",
+            jevApiKey = "decision-key",
+            decisionRoutingEnabled = true,
+            qualityRoutingModel = RoutingModel(AiProvider.ANTHROPIC, "claude-sonnet-5-5"),
+            anthropicApiKey = "quality-key"
+        )
+
+        val result = router.streamReply(
+            question = "Walk me through it",
+            settings = settings,
+            history = listOf("user" to "Prev Q", "assistant" to "Prev A"),
+            onTextDelta = { deltas += it }
+        )
+
+        assertEquals(AiProvider.ANTHROPIC, result.provider)
+        assertEquals("claude-sonnet-5-5", result.modelId)
+        assertEquals("Step 1. Step 2.", result.text)
+        assertEquals(listOf("Step 1. ", "Step 2."), deltas)
+        assertTrue(seenPrompt.contains("Prev Q"))
+        assertTrue(result.error == null)
+    }
+
+    @Test
+    fun streamReplyFallsBackToPrimaryWhenRoutedSlotFailsBeforeFirstDelta() = runBlocking {
+        serverRule.server.enqueue(MockResponse(body = decision("fast", 0.92, 0.88)))
+        val deltas = mutableListOf<String>()
+        val router = DecisionRouter(
+            jevEndpoint = serverRule.server.url("/v1/systemone").toString(),
+            serviceFactory = { selected ->
+                if (selected.aiProvider == AiProvider.ANTHROPIC) {
+                    StreamingFakeService(selected.aiProvider, listOf(
+                        AiStreamEvent.Error(ProviderErrorKind.RATE_LIMIT, "rate limited", 429)
+                    ))
+                } else {
+                    StreamingFakeService(selected.aiProvider, listOf(
+                        AiStreamEvent.TextDelta("Primary "),
+                        AiStreamEvent.TextDelta("answer"),
+                        AiStreamEvent.Completed("Primary answer")
+                    ))
+                }
+            }
+        )
+        val settings = ApiSettings(
+            aiProvider = AiProvider.GEMINI,
+            geminiApiKey = "primary",
+            jevApiKey = "decision-key",
+            decisionRoutingEnabled = true,
+            fastRoutingModel = RoutingModel(AiProvider.ANTHROPIC, "claude-haiku-4-5"),
+            anthropicApiKey = "fast-key"
+        )
+
+        val result = router.streamReply("Quick question", settings) { deltas += it }
+
+        assertEquals(AiProvider.GEMINI, result.provider)
+        assertEquals("fallback", result.code)
+        assertEquals("Primary answer", result.text)
+        assertEquals(listOf("Primary ", "answer"), deltas)
+    }
+
+    @Test
+    fun streamReplyAbortsWithoutFallbackStitchWhenStreamFailsMidAnswer() = runBlocking {
+        serverRule.server.enqueue(MockResponse(body = decision("fast", 0.92, 0.88)))
+        val deltas = mutableListOf<String>()
+        var primaryCalled = false
+        val router = DecisionRouter(
+            jevEndpoint = serverRule.server.url("/v1/systemone").toString(),
+            serviceFactory = { selected ->
+                if (selected.aiProvider == AiProvider.ANTHROPIC) {
+                    StreamingFakeService(selected.aiProvider, listOf(
+                        AiStreamEvent.TextDelta("Partial "),
+                        AiStreamEvent.Error(ProviderErrorKind.SERVICE_UNAVAILABLE, "stream dropped", 503)
+                    ))
+                } else {
+                    primaryCalled = true
+                    StreamingFakeService(selected.aiProvider, listOf(AiStreamEvent.Completed("Primary")))
+                }
+            }
+        )
+        val settings = ApiSettings(
+            aiProvider = AiProvider.GEMINI,
+            geminiApiKey = "primary",
+            jevApiKey = "decision-key",
+            decisionRoutingEnabled = true,
+            fastRoutingModel = RoutingModel(AiProvider.ANTHROPIC, "claude-haiku-4-5"),
+            anthropicApiKey = "fast-key"
+        )
+
+        val result = router.streamReply("Quick question", settings) { deltas += it }
+
+        assertTrue(!primaryCalled)
+        assertEquals(listOf("Partial "), deltas)
+        assertEquals("", result.text)
+        assertEquals("failed", result.code)
+        assertTrue(result.error!!.contains("stream dropped"))
+    }
+
+    @Test
+    fun streamReplyRejectsIncompleteOrBothFailedStreamsAsErrors() = runBlocking {
+        val incomplete = DecisionRouter().streamReply(
+            question = "hi",
+            settings = ApiSettings(geminiApiKey = "primary"),
+            primaryService = StreamingFakeService(AiProvider.GEMINI, listOf(AiStreamEvent.TextDelta("cut off")))
+        )
+        assertEquals("", incomplete.text)
+        assertEquals("incomplete_stream", incomplete.error)
+
+        serverRule.server.enqueue(MockResponse(body = decision("quality", 0.90, 0.85)))
+        val bothFailRouter = DecisionRouter(
+            jevEndpoint = serverRule.server.url("/").toString(),
+            serviceFactory = { selected ->
+                ErrorService(selected.aiProvider, if (selected.aiProvider == AiProvider.GEMINI) "Primary 401" else "Slot 500")
+            }
+        )
+        val bothFailed = bothFailRouter.streamReply(
+            question = "hi",
+            settings = ApiSettings(
+                geminiApiKey = "primary",
+                anthropicApiKey = "other",
+                jevApiKey = "decision",
+                decisionRoutingEnabled = true,
+                qualityRoutingModel = RoutingModel(AiProvider.ANTHROPIC, "quality")
+            )
+        )
+        assertEquals("", bothFailed.text)
+        assertTrue(bothFailed.error!!.contains("Primary 401"))
+    }
+
     private fun decision(choice: String, probability: Double, confidence: Double): String {
         val probabilities = JSONObject()
         listOf("fast", "balanced", "quality").forEach { probabilities.put(it, if (it == choice) probability else (1 - probability) / 2) }
@@ -177,6 +326,22 @@ class DecisionRouterTest {
             onChat(userMessage)
             return "response"
         }
+        override suspend fun analyzeImage(imageData: ByteArray, prompt: String): String = "unsupported"
+        override fun clearHistory() = Unit
+    }
+
+    private class StreamingFakeService(
+        override val provider: AiProvider,
+        private val events: List<AiStreamEvent>,
+        private val onPrompt: (String) -> Unit = {}
+    ) : AiServiceProvider {
+        override suspend fun transcribe(pcmAudioData: ByteArray, languageCode: String): SpeechResult =
+            SpeechResult.Error("unsupported")
+        override fun streamChat(userMessage: String): Flow<AiStreamEvent> = flow {
+            onPrompt(userMessage)
+            for (event in events) emit(event)
+        }
+        override suspend fun chat(userMessage: String): String = error("chat() should not be called directly")
         override suspend fun analyzeImage(imageData: ByteArray, prompt: String): String = "unsupported"
         override fun clearHistory() = Unit
     }
