@@ -74,6 +74,9 @@ class BluetoothSppManager(
             PhotoTransferConstants.PACKET_TYPE_DATA,
             PhotoTransferConstants.PACKET_TYPE_END
         )
+
+        private fun formatTypeCode(code: Int): String =
+            if (code >= 0) "0x%02X (%d)".format(java.util.Locale.US, code, code) else code.toString()
     }
     
     private val bluetoothAdapter: BluetoothAdapter? =
@@ -514,11 +517,7 @@ class BluetoothSppManager(
                 
                 if (messageJson.isNotEmpty()) {
                     try {
-                        val message = Message.fromJson(messageJson)
-                        if (message == null) {
-                            Log.e(TAG, "Failed to parse message: $messageJson")
-                            continue
-                        }
+                        val message = parseIncomingMessage(messageJson) ?: continue
                         Log.d(TAG, "Received message: ${message.type}")
                         
                         // Process messages
@@ -596,6 +595,21 @@ class BluetoothSppManager(
         } catch (e: Exception) {
             Log.e(TAG, "Error processing data", e)
         }
+    }
+
+    private fun parseIncomingMessage(messageJson: String): Message? {
+        val message = Message.fromJson(messageJson)
+        if (message != null) return message
+        val unknownType = runCatching {
+            val json = org.json.JSONObject(messageJson)
+            if (json.has("type")) json.getInt("type").takeIf { MessageType.fromCode(it) == null } else null
+        }.getOrNull()
+        if (unknownType != null) {
+            Log.w(TAG, "Ignoring unknown message type: ${formatTypeCode(unknownType)}")
+        } else {
+            Log.w(TAG, "Failed to parse JSON message (${messageJson.length} chars)")
+        }
+        return null
     }
     
     /**

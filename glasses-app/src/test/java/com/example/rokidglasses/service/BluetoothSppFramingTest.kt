@@ -22,6 +22,7 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.shadows.ShadowLog
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -192,12 +193,34 @@ class BluetoothSppFramingTest {
         parse("not json at all")
         parse("")
         parse("{ broken json")
+        parse("{}")
+        parse("{\"type\":\"invalid\"}")
         parse("{\"type\":999999}")
         parse("{\"type\":${MessageType.DISPLAY_TEXT.code},\"binaryData\":\"!!!not base64!!!\"}")
 
         // Only the last one is a known type; its unusable payload becomes null.
         assertThat(received).hasSize(1)
         assertThat(received.single().type).isEqualTo(MessageType.DISPLAY_TEXT)
+    }
+
+    @Test
+    fun `unknown message types from a newer phone are dropped with a log line`() = runBlocking {
+        val received = collectMessages()
+        ShadowLog.clear()
+
+        val frames = listOf(
+            """{"id":"u1","type":46,"timestamp":1,"payload":"future delta"}""",
+            """{"id":"u2","type":-7,"timestamp":2}""",
+            Message(type = MessageType.DISPLAY_TEXT, payload = "still works").toJson()
+        ).joinToString("\n", postfix = "\n").toByteArray(Charsets.UTF_8)
+
+        readAll(frames)
+
+        assertThat(received.map { it.type }).containsExactly(MessageType.DISPLAY_TEXT)
+        assertThat(received.single().payload).isEqualTo("still works")
+        val logs = ShadowLog.getLogsForTag("BluetoothSppClient").map { it.msg }
+        assertThat(logs.any { it.contains("Ignoring unknown message type") && it.contains("0x2E (46)") }).isTrue()
+        assertThat(logs.any { it.contains("Ignoring unknown message type") && it.contains("-7") }).isTrue()
     }
 
     @Test
