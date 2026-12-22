@@ -109,4 +109,60 @@ class EdgeTtsSpeechTest : TextToSpeechServiceTestBase() {
         verify(exactly = 3) { engine.speak("hello", TextToSpeech.QUEUE_FLUSH, null, null) }
         coVerify(exactly = 0) { service.playAudioData(any()) }
     }
+
+    @Test
+    fun `queued sentences are synthesized one by one with a single voice`() {
+        val scope = TestScope()
+        useEdge(scope)
+        edgeResponse = { listener, socket ->
+            listener.onMessage(socket, audioFrame(byteArrayOf(7)))
+            listener.onMessage(socket, "Path:turn.end")
+        }
+        val queue = service.openQueue()
+        queue.enqueue("你好。")
+        queue.enqueue("OK!")
+        queue.finish()
+        scope.runCurrent()
+
+        val ssml = sentFrames.filter { it.contains("Path:ssml") }
+        assertThat(ssml).hasSize(2)
+        assertThat(ssml[0]).contains("你好。")
+        assertThat(ssml[1]).contains("OK!")
+        assertThat(ssml[1]).contains("xml:lang='zh-CN'")
+        coVerify(exactly = 2) { service.playAudioData(byteArrayOf(7)) }
+        verify(exactly = 0) { engine.speak(any<CharSequence>(), any(), any(), any()) }
+    }
+
+    @Test
+    fun `after a failed sentence the system engine speaks the rest of the queue`() {
+        val scope = TestScope()
+        useEdge(scope)
+        edgeResponse = { listener, socket -> listener.onFailure(socket, IOException("offline"), null) }
+        val queue = service.openQueue()
+        queue.enqueue("One.")
+        queue.enqueue("Two.")
+        scope.runCurrent()
+
+        assertThat(sentFrames.count { it.contains("Path:ssml") }).isEqualTo(1)
+        verify(exactly = 1) { engine.speak("One.", TextToSpeech.QUEUE_ADD, null, null) }
+        verify(exactly = 1) { engine.speak("Two.", TextToSpeech.QUEUE_ADD, null, null) }
+    }
+
+    @Test
+    fun `a sentence a Korean voice cannot say is skipped without giving up on Edge`() {
+        val scope = TestScope()
+        useEdge(scope)
+        settings = settings.copy(ttsVoiceOverride = "ko-KR-SunHiNeural")
+        edgeResponse = { listener, socket ->
+            listener.onMessage(socket, audioFrame(byteArrayOf(7)))
+            listener.onMessage(socket, "Path:turn.end")
+        }
+        val queue = service.openQueue()
+        queue.enqueue("你好。")
+        queue.enqueue("안녕.")
+        scope.runCurrent()
+
+        assertThat(sentFrames.single { it.contains("Path:ssml") }).contains("안녕.")
+        verify(exactly = 0) { engine.speak(any<CharSequence>(), any(), any(), any()) }
+    }
 }

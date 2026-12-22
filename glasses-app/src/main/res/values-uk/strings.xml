@@ -47,6 +47,7 @@
     <!-- Pagination -->
     <string name="page_indicator">%1$d / %2$d</string>
     <string name="swipe_for_more">Проведіть вгору/вниз для продовження</string>
+    <string name="more_marker">ще ▸</string>
     <string name="swipe_up_previous">▲ Вгору - попередня</string>
     <string name="swipe_down_next">▼ Вниз - наступна</string>
     <string name="swipe_left_right_pages">← Проведіть, щоб побачити інші сторінки →</string>

@@ -66,6 +66,19 @@ class PhoneAIServiceRoutingTest {
     private var settings = ApiSettings(geminiApiKey = "key")
     private val settingsRepository = mockk<SettingsRepository>(relaxed = true)
 
+    // What was queued for speech, and how often it was silenced.
+    private val spoken = mutableListOf<String>()
+    private var silenced = 0
+
+    private fun recordingTts(): TextToSpeechService = mockk<TextToSpeechService>(relaxed = true).also { tts ->
+        every { tts.openQueue() } answers {
+            mockk<SpeechQueue>(relaxed = true).also { queue ->
+                every { queue.enqueue(any()) } answers { spoken += firstArg<String>() }
+                every { queue.cancel() } answers { silenced++ }
+            }
+        }
+    }
+
     @Before
     fun setUp() {
         service = Robolectric.buildService(PhoneAIService::class.java).get()
@@ -237,10 +250,10 @@ class PhoneAIServiceRoutingTest {
     // ==================== Spoken questions ====================
 
     @Test
-    fun `a spoken question is answered, shown, saved and spoken`() = runBlocking {
+    fun `a spoken question is answered, shown, saved and spoken`() = runBlocking<Unit> {
         val repo = mockk<ConversationRepository>(relaxed = true)
         val recordings = mockk<RecordingRepository>(relaxed = true)
-        val tts = mockk<TextToSpeechService>(relaxed = true)
+        val tts = recordingTts()
         val speech = mockk<AiServiceProvider>(relaxed = true)
         coEvery { speech.transcribe(any(), any()) } returns SpeechResult.Success("what time is it")
         set("aiService", Answering("**bold** answer"))
@@ -274,7 +287,7 @@ class PhoneAIServiceRoutingTest {
                 any(), eq("what time is it"), eq("bold answer"), eq("GEMINI"), eq(modelId), any()
             )
         }
-        verify { tts.speak("bold answer", any()) }
+        assertThat(spoken).containsExactly("bold answer")
     }
 
     @Test
@@ -325,10 +338,10 @@ class PhoneAIServiceRoutingTest {
     }
 
     @Test
-    fun `a spoken question streams deltas and end marker when glasses advertise streaming`() = runBlocking {
+    fun `a spoken question streams deltas and end marker when glasses advertise streaming`() = runBlocking<Unit> {
         val repo = mockk<ConversationRepository>(relaxed = true)
         val recordings = mockk<RecordingRepository>(relaxed = true)
-        val tts = mockk<TextToSpeechService>(relaxed = true)
+        val tts = recordingTts()
         val speech = mockk<AiServiceProvider>(relaxed = true)
         coEvery { speech.transcribe(any(), any()) } returns SpeechResult.Success("stream it")
         set("aiService", Streaming(listOf(
@@ -369,7 +382,7 @@ class PhoneAIServiceRoutingTest {
         assertThat(end).isEqualTo(AiStreamPayload(d0.streamId, 2, "Hello world!"))
         assertThat(seen.last().type).isEqualTo(MessageType.AI_RESPONSE_TEXT)
         assertThat(seen.last().payload).isEqualTo("Hello world!")
-        verify { tts.speak("Hello world!", any()) }
+        assertThat(spoken).containsExactly("Hello world!")
     }
 
     @Test
@@ -399,7 +412,7 @@ class PhoneAIServiceRoutingTest {
     fun `a mid-stream error sends AI_ERROR and never commits or speaks partial answers`() = runBlocking {
         val repo = mockk<ConversationRepository>(relaxed = true)
         val recordings = mockk<RecordingRepository>(relaxed = true)
-        val tts = mockk<TextToSpeechService>(relaxed = true)
+        val tts = recordingTts()
         val speech = mockk<AiServiceProvider>(relaxed = true)
         coEvery { speech.transcribe(any(), any()) } returns SpeechResult.Success("will fail")
         set("aiService", Streaming(listOf(
@@ -420,7 +433,7 @@ class PhoneAIServiceRoutingTest {
         assertThat(toGlasses.last().payload).isEqualTo(RoutingReason.failure(service, "connection reset"))
         coVerify(exactly = 0) { repo.addAssistantMessage(any(), any(), any(), any(), any(), any()) }
         coVerify(exactly = 0) { recordings.saveGlassesRecording(any(), any(), any(), any(), any(), any()) }
-        verify(exactly = 0) { tts.speak(any(), any()) }
+        assertThat(spoken).isEmpty()
     }
 
     @Test
@@ -439,6 +452,121 @@ class PhoneAIServiceRoutingTest {
         assertThat(toGlasses.none { it.type == MessageType.AI_STREAM_END }).isTrue()
         assertThat(toGlasses.last().type).isEqualTo(MessageType.AI_ERROR)
         assertThat(toGlasses.last().payload).isEqualTo(RoutingReason.failure(service, "empty_response"))
+    }
+
+        private fun askWith(service: AiServiceProvider, tts: TextToSpeechService = recordingTts()): TextToSpeechService {
+        val speech = mockk<AiServiceProvider>(relaxed = true)
+        coEvery { speech.transcribe(any(), any()) } returns SpeechResult.Success("a question")
+        set("aiService", service)
+        set("speechService", speech)
+        set("ttsService", tts)
+        return tts
+    }
+
+    @Test
+    fun `sentences are spoken while the answer is still being generated`() = runBlocking {
+        val spokenAtDelta = mutableListOf<List<String>>()
+        askWith(Scripted {
+            emit(AiStreamEvent.TextDelta("**First** one. Sec"))
+            spokenAtDelta += spoken.toList()
+            emit(AiStreamEvent.TextDelta("ond one. Last"))
+            spokenAtDelta += spoken.toList()
+            emit(AiStreamEvent.Completed("**First** one. Second one. Last"))
+        })
+
+        call<Unit>("processVoiceData", ByteArray(2_000))
+
+        assertThat(spokenAtDelta).containsExactly(
+            listOf("First one."), listOf("First one.", "Second one.")
+        ).inOrder()
+        assertThat(spoken).containsExactly("First one.", "Second one.", "Last").inOrder()
+        assertThat(silenced).isEqualTo(0)
+    }
+
+    @Test
+    fun `an answer that fails after a sentence is silenced at once`() = runBlocking {
+        askWith(Streaming(listOf(
+            AiStreamEvent.TextDelta("A finished sentence. An unfinished"),
+            AiStreamEvent.Error(ProviderErrorKind.SERVICE_UNAVAILABLE, "connection reset", 503)
+        )))
+
+        call<Unit>("processVoiceData", ByteArray(2_000))
+
+        assertThat(silenced).isEqualTo(1)
+        assertThat(spoken).containsExactly("A finished sentence.")
+        assertThat(toGlasses.last().type).isEqualTo(MessageType.AI_ERROR)
+    }
+
+    @Test
+    fun `an error text returned as an answer is never shown or spoken`() = runBlocking {
+        set("companionStreaming", true)
+        askWith(Streaming(listOf(
+            AiStreamEvent.TextDelta("Err"),
+            AiStreamEvent.TextDelta("or: quota exceeded. Try later."),
+            AiStreamEvent.Completed("Error: quota exceeded. Try later.")
+        )))
+
+        call<Unit>("processVoiceData", ByteArray(2_000))
+
+        assertThat(spoken).isEmpty()
+        assertThat(toGlasses.map { it.type }).doesNotContain(MessageType.AI_STREAM_DELTA)
+        assertThat(toGlasses.last().type).isEqualTo(MessageType.AI_ERROR)
+    }
+
+    @Test
+    fun `starting a new question stops speech and keeps the old answer off the glasses`() = runBlocking {
+        val repo = mockk<ConversationRepository>(relaxed = true)
+        set("companionStreaming", true)
+        set("conversationRepository", repo)
+        set("currentVoiceConversationId", "voice-1")
+        lateinit var tts: TextToSpeechService
+        tts = askWith(Scripted {
+            emit(AiStreamEvent.TextDelta("Old one. "))
+            call<Unit>("handleGlassesMessage", Message(type = MessageType.VOICE_START))
+            emit(AiStreamEvent.TextDelta("Old two."))
+            emit(AiStreamEvent.Completed("Old one. Old two."))
+        })
+
+        call<Unit>("processVoiceData", ByteArray(2_000))
+
+        verify(exactly = 1) { tts.stopSpeaking() }
+        verify(exactly = 1) { tts.openQueue() }
+        assertThat(toGlasses.count { it.type == MessageType.AI_STREAM_DELTA }).isEqualTo(1)
+        assertThat(toGlasses.map { it.type }).doesNotContain(MessageType.AI_STREAM_END)
+        // It was still answered, so it stays in the history on the phone.
+        coVerify { repo.addAssistantMessage(eq("voice-1"), eq("Old one. Old two."), any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun `an outdated answer that has not spoken yet does not interrupt the newer one`() = runBlocking {
+        lateinit var tts: TextToSpeechService
+        tts = askWith(Scripted {
+            call<Unit>("handleGlassesMessage", Message(type = MessageType.VOICE_CANCEL))
+            emit(AiStreamEvent.TextDelta("Too late. "))
+            emit(AiStreamEvent.Completed("Too late. "))
+        })
+
+        call<Unit>("processVoiceData", ByteArray(2_000))
+
+        verify(exactly = 1) { tts.stopSpeaking() }
+        verify(exactly = 0) { tts.openQueue() }
+    }
+
+    @Test
+    fun `a crash while answering silences the answer and is reported`() = runBlocking {
+        val recordings = mockk<RecordingRepository>(relaxed = true)
+        val broken = mockk<ConversationRepository>(relaxed = true)
+        coEvery { broken.getMessagesForConversationSync(any()) } throws IllegalStateException("db closed")
+        set("recordingRepository", recordings)
+        set("conversationRepository", broken)
+        set("currentVoiceConversationId", "voice-1")
+        askWith(Answering("never reached"))
+
+        call<Unit>("processVoiceData", ByteArray(2_000))
+
+        assertThat(spoken).isEmpty()
+        assertThat(toGlasses.last().type).isEqualTo(MessageType.AI_ERROR)
+        assertThat(toGlasses.last().payload).contains("db closed")
     }
 
     // ==================== Phone recordings ====================
@@ -612,6 +740,18 @@ class PhoneAIServiceRoutingTest {
         override fun streamChat(userMessage: String): Flow<AiStreamEvent> = flow {
             for (event in events) emit(event)
         }
+        override suspend fun chat(userMessage: String): String = error("chat() should not be used on streaming path")
+        override suspend fun analyzeImage(imageData: ByteArray, prompt: String): String = "unsupported"
+        override fun clearHistory() = Unit
+    }
+
+    private class Scripted(
+        private val script: suspend kotlinx.coroutines.flow.FlowCollector<AiStreamEvent>.() -> Unit
+    ) : AiServiceProvider {
+        override val provider = AiProvider.GEMINI
+        override suspend fun transcribe(pcmAudioData: ByteArray, languageCode: String): SpeechResult =
+            SpeechResult.Error("unsupported")
+        override fun streamChat(userMessage: String): Flow<AiStreamEvent> = flow { script() }
         override suspend fun chat(userMessage: String): String = error("chat() should not be used on streaming path")
         override suspend fun analyzeImage(imageData: ByteArray, prompt: String): String = "unsupported"
         override fun clearHistory() = Unit

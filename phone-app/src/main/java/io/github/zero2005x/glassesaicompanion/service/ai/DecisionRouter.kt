@@ -180,7 +180,7 @@ class DecisionRouter(
             )
             val response = service.chat(preparePrompt(service, question, history))
             val serviceError = (service as? ChatErrorSource)?.lastChatError
-            if (serviceError != null || response.isBlank() || response.startsWith("Error:", ignoreCase = true)) {
+            if (serviceError != null || response.isBlank() || response.startsWith(ERROR_PREFIX, ignoreCase = true)) {
                 ChatAttempt(error = serviceError ?: response.ifBlank { "empty_response" })
             } else ChatAttempt(text = response)
         } catch (e: CancellationException) {
@@ -208,6 +208,7 @@ class DecisionRouter(
             )
             val prompt = preparePrompt(service, question, history)
             val accumulated = StringBuilder()
+            var forwarded = 0
             var completedText: String? = null
             var streamError: String? = null
             service.streamChat(prompt).collect { event ->
@@ -218,8 +219,14 @@ class DecisionRouter(
                             streamError = ProviderApiException.sanitize(latentError).ifBlank { "stream_failed" }
                         } else if (streamError == null && event.text.isNotEmpty()) {
                             accumulated.append(event.text)
-                            emittedDelta = true
-                            onTextDelta(event.text)
+                            // Hold back an opening that is, or may still turn into, a provider's
+                            // "Error: ..." text: once shown or spoken it cannot be taken back.
+                            val pending = accumulated.substring(forwarded)
+                            if (forwarded > 0 || !mayBeErrorText(pending)) {
+                                forwarded = accumulated.length
+                                emittedDelta = true
+                                onTextDelta(pending)
+                            }
                         }
                     }
                     is AiStreamEvent.Completed -> {
@@ -240,7 +247,7 @@ class DecisionRouter(
             when {
                 serviceError != null -> StreamAttempt(error = serviceError, emittedDelta = emittedDelta)
                 finalAnswer == null -> StreamAttempt(error = "incomplete_stream", emittedDelta = emittedDelta)
-                finalAnswer.isBlank() || finalAnswer.startsWith("Error:", ignoreCase = true) ->
+                finalAnswer.isBlank() || finalAnswer.startsWith(ERROR_PREFIX, ignoreCase = true) ->
                     StreamAttempt(error = finalAnswer.ifBlank { "empty_response" }, emittedDelta = emittedDelta)
                 else -> StreamAttempt(text = finalAnswer, emittedDelta = emittedDelta)
             }
@@ -254,6 +261,9 @@ class DecisionRouter(
             )
         }
     }
+
+    private fun mayBeErrorText(opening: String): Boolean =
+        opening.startsWith(ERROR_PREFIX, ignoreCase = true) || ERROR_PREFIX.startsWith(opening, ignoreCase = true)
 
     private fun usable(model: RoutingModel, settings: ApiSettings): Boolean =
         model.modelId.isNotBlank() &&
@@ -346,6 +356,7 @@ class DecisionRouter(
     }
 
     companion object {
+        private const val ERROR_PREFIX = "Error:"
         private val TIERS = listOf("fast", "balanced", "quality")
         const val CODE_FAILED = "failed"
         private const val CODE_FALLBACK = "fallback"

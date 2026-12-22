@@ -47,6 +47,7 @@
     <!-- Pagination -->
     <string name="page_indicator">%1$d / %2$d</string>
     <string name="swipe_for_more">上下滑动查看更多</string>
+    <string name="more_marker">更多 ▸</string>
     <string name="swipe_up_previous">▲ 向上滑动看上页</string>
     <string name="swipe_down_next">▼ 向下滑动看下页</string>
     <string name="swipe_left_right_pages">← 滑动查看更多页面 →</string>

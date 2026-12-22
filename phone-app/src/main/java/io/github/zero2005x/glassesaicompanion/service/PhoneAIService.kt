@@ -9,6 +9,7 @@ import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.example.rokidcommon.Constants
+import com.example.rokidcommon.protocol.MarkdownCleaner
 import com.example.rokidcommon.protocol.Message
 import com.example.rokidcommon.protocol.MessageType
 import com.example.rokidcommon.protocol.GlassesDisplayConfig
@@ -46,6 +47,9 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.channels.Channel
 
 /**
  * Phone AI Service
@@ -64,19 +68,6 @@ class PhoneAIService : Service() {
 
         // Fast Gemini model used for the development fallback and as the speech fallback.
         private const val GEMINI_FLASH_MODEL = "gemini-3.8-flash"
-
-        // Pre-compiled patterns for cleanMarkdown (compiled once, not per call)
-        private val boldAsteriskRegex = Regex("\\*\\*(.+?)\\*\\*")
-        private val italicAsteriskRegex = Regex("(?<![\\w*])\\*(.+?)\\*(?![\\w*])")
-        private val boldUnderscoreRegex = Regex("(?<![\\w])__(.+?)__(?![\\w])")
-        private val italicUnderscoreRegex = Regex("(?<![\\w])_(.+?)_(?![\\w])")
-        private val headerRegex = Regex("^#{1,6}\\s*", RegexOption.MULTILINE)
-        private val codeBlockRegex = Regex("```[\\s\\S]*?```")
-        private val inlineCodeRegex = Regex("`(.+?)`")
-        private val linkRegex = Regex("\\[(.+?)]\\(.+?\\)")
-        private val bulletRegex = Regex("^[\\-*+]\\s+", RegexOption.MULTILINE)
-        private val numberedListRegex = Regex("^\\d+\\.\\s+", RegexOption.MULTILINE)
-        private val extraNewlinesRegex = Regex("\\n{3,}")
     }
     
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -109,7 +100,10 @@ class PhoneAIService : Service() {
     private var companionCamera = false
     // True when the connected glasses advertise incremental answer streaming in DISPLAY_METRICS
     private var companionStreaming = false
-    
+    // Number of the newest voice question; an older one that is still being answered no longer
+    // speaks or streams to the glasses, but its answer is still saved and shown on the phone.
+    private val latestVoiceQuestion = AtomicLong()
+
     // Gemini Live session (real-time bidirectional voice)
     private var liveSession: GeminiLiveSession? = null
     
@@ -562,7 +556,9 @@ class PhoneAIService : Service() {
                     Log.d(TAG, "Live mode active, audio streams directly to Gemini")
                     return
                 }
-                
+
+                silenceCurrentAnswer()
+
                 // Check STT service availability before allowing recording
                 if (sttService == null && speechService == null) {
                     Log.e(TAG, "STT service not available - API key not configured")
@@ -582,6 +578,7 @@ class PhoneAIService : Service() {
                     payload = getString(R.string.glasses_recording)
                 ))
             }
+            MessageType.VOICE_CANCEL -> silenceCurrentAnswer()
             MessageType.HEARTBEAT -> {
                 bluetoothManager?.sendMessage(Message(type = MessageType.HEARTBEAT_ACK))
             }
@@ -695,7 +692,7 @@ class PhoneAIService : Service() {
             check(analysisError == null && analysisResult.isNotBlank()) { analysisError ?: "empty_response" }
             
             // Clean markdown for glasses display
-            val cleanedResult = cleanMarkdown(analysisResult)
+            val cleanedResult = MarkdownCleaner.clean(analysisResult)
             
             Log.d(TAG, "Photo analysis completed (${cleanedResult.length} characters)")
             
@@ -728,11 +725,20 @@ class PhoneAIService : Service() {
         }
     }
 
+    /** The wearer moved on: stop speaking, and stop streaming the answer in progress. */
+    private fun silenceCurrentAnswer() {
+        latestVoiceQuestion.incrementAndGet()
+        ttsService?.stopSpeaking()
+    }
+
     /**
      * Process voice data received from glasses
      */
     private suspend fun processVoiceData(audioData: ByteArray) {
         val receivedAt = System.currentTimeMillis()
+        val question = latestVoiceQuestion.incrementAndGet()
+        val isLatest = { latestVoiceQuestion.get() == question }
+        val speaker = StreamingSpeaker { if (isLatest()) ttsService?.openQueue() else null }
         try {
             // Check if any speech service is available
             if (sttService == null && speechService == null) {
@@ -809,14 +815,18 @@ class PhoneAIService : Service() {
             val streamId = java.util.UUID.randomUUID().toString()
             var deltaSeq = 0
             Log.d(TAG, "Getting AI response (streamToGlasses=$streamToGlasses)...")
+            // Streaming glasses may already be recording, or showing the answer to, a newer question.
+            suspend fun sendAnswer(message: Message) {
+                if (!streamToGlasses || isLatest()) bluetoothManager?.sendMessage(message)
+            }
             val routedReply = streamReplyToTranscript(transcript, settings) { delta ->
-                if (streamToGlasses) {
-                    bluetoothManager?.sendMessage(Message.aiStreamDelta(streamId, deltaSeq++, delta))
-                }
+                if (streamToGlasses) sendAnswer(Message.aiStreamDelta(streamId, deltaSeq++, delta))
+                speaker.onDelta(delta)
             }
             if (routedReply.error != null) {
+                speaker.abort()
                 val errorText = io.github.zero2005x.glassesaicompanion.data.RoutingReason.failure(this, routedReply.error)
-                bluetoothManager?.sendMessage(Message.aiError(errorText))
+                sendAnswer(Message.aiError(errorText))
                 ServiceBridge.emitConversation(Message(type = MessageType.AI_ERROR, payload = errorText))
                 recordRoutingMetric(RoutingMetricSource.GLASSES_VOICE, settings, routedReply, receivedAt, 0, true)
                 return
@@ -824,10 +834,11 @@ class PhoneAIService : Service() {
             val rawAiResponse = routedReply.text
 
             // Clean markdown formatting for better display on glasses
-            val aiResponse = cleanMarkdown(rawAiResponse)
+            val aiResponse = MarkdownCleaner.clean(rawAiResponse)
             if (aiResponse.isBlank()) {
+                speaker.abort()
                 val errorText = io.github.zero2005x.glassesaicompanion.data.RoutingReason.failure(this, "empty_response")
-                bluetoothManager?.sendMessage(Message.aiError(errorText))
+                sendAnswer(Message.aiError(errorText))
                 ServiceBridge.emitConversation(Message(type = MessageType.AI_ERROR, payload = errorText))
                 recordRoutingMetric(
                     RoutingMetricSource.GLASSES_VOICE,
@@ -843,11 +854,13 @@ class PhoneAIService : Service() {
             Log.d(TAG, "AI response completed (${aiResponse.length} characters, streamed=$streamToGlasses, deltas=$deltaSeq)")
             
             // 6. Send AI response to glasses (end-of-stream marker when negotiated, whole answer otherwise) and phone UI
-            if (streamToGlasses) {
-                bluetoothManager?.sendMessage(Message.aiStreamEnd(streamId, deltaSeq, aiResponse))
-            } else {
-                bluetoothManager?.sendMessage(Message.aiResponseText(aiResponse))
-            }
+            sendAnswer(
+                if (streamToGlasses) Message.aiStreamEnd(streamId, deltaSeq, aiResponse)
+                else Message.aiResponseText(aiResponse)
+            )
+
+            // 6.0 Speak the rest; earlier sentences were queued as they arrived
+            speaker.finish(rawAiResponse)
             
             ServiceBridge.emitConversation(Message(
                 type = MessageType.AI_RESPONSE_TEXT,
@@ -873,17 +886,16 @@ class PhoneAIService : Service() {
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to save glasses recording", e)
             }
-            
-            // 7. TTS voice playback (optional)
-            ttsService?.speak(aiResponse) { }
-            
+
         } catch (e: kotlin.coroutines.cancellation.CancellationException) {
+            speaker.abort()
             // Service is being stopped, don't treat this as an error
             Log.d(TAG, "Voice processing cancelled (service stopping)")
             throw e  // Re-throw to properly propagate cancellation
         } catch (e: Exception) {
+            speaker.abort()
             Log.e(TAG, "Error processing voice data", e)
-            bluetoothManager?.sendMessage(Message.aiError(getString(R.string.processing_failed, e.message ?: "")))
+            if (isLatest() || !companionStreaming) bluetoothManager?.sendMessage(Message.aiError(getString(R.string.processing_failed, e.message ?: "")))
         }
     }
     
@@ -1124,7 +1136,7 @@ class PhoneAIService : Service() {
                 return
             }
             val rawAiResponse = routedReply.text
-            val aiResponse = cleanMarkdown(rawAiResponse)
+            val aiResponse = MarkdownCleaner.clean(rawAiResponse)
             
             Log.d(TAG, "Phone recording AI response completed (${aiResponse.length} characters)")
             
@@ -1268,35 +1280,6 @@ class PhoneAIService : Service() {
         } catch (e: Exception) {
             Log.w(TAG, "Failed to notify error state", e)
         }
-    }
-    
-    /**
-     * Clean markdown formatting from AI response for better display.
-     * Patterns are pre-compiled in the companion object; single-asterisk and
-     * single-underscore rules require word boundaries so legitimate text such
-     * as snake_case_names or a*b*c is not corrupted.
-     */
-    private fun cleanMarkdown(text: String): String {
-        return text
-            // Remove bold/italic markers
-            .replace(boldAsteriskRegex, "$1")      // **bold**
-            .replace(italicAsteriskRegex, "$1")    // *italic*
-            .replace(boldUnderscoreRegex, "$1")    // __bold__
-            .replace(italicUnderscoreRegex, "$1")  // _italic_
-            // Remove headers
-            .replace(headerRegex, "")
-            // Remove code blocks
-            .replace(codeBlockRegex, "")
-            .replace(inlineCodeRegex, "$1")
-            // Remove links but keep text
-            .replace(linkRegex, "$1")
-            // Remove bullet points
-            .replace(bulletRegex, "• ")
-            // Remove numbered lists formatting
-            .replace(numberedListRegex, "")
-            // Clean up extra whitespace
-            .replace(extraNewlinesRegex, "\n\n")
-            .trim()
     }
     
     /**
@@ -1698,6 +1681,18 @@ class TextToSpeechService(private val context: android.content.Context) {
     // (Sonar `kotlin:S6311` — avoid hardcoded dispatchers in suspend bodies).
     private val mainDispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.Main
 
+    // Only one thing is spoken at a time; these describe it.
+    private val speechLock = Any()
+    private var speechJob: Job? = null
+    private var activeQueue: SpeechQueue? = null
+    private val currentPlayback = AtomicReference<Playback?>()
+
+    private class Playback(val player: android.media.MediaPlayer, val file: java.io.File) {
+        val finished = CompletableDeferred<Unit>()
+    }
+
+    private class PreparedSentence(val text: String, val languageSample: String, val audio: ByteArray?)
+
     init {
         // Always initialise system TTS so it's available as fallback / if user picks SYSTEM_TTS
         tts = android.speech.tts.TextToSpeech(context) { status ->
@@ -1713,33 +1708,137 @@ class TextToSpeechService(private val context: android.content.Context) {
     }
 
     /**
-     * Primary speak entry-point. Reads TTS provider preference from [SettingsRepository].
+     * Speaks a whole text, replacing whatever is being spoken.
+     * Reads TTS provider preference from [SettingsRepository].
      */
     fun speak(text: String, onAudioChunk: (ByteArray) -> Unit) {
         val settings = SettingsRepository.getInstance(context).getSettings()
+        interruptSpeech()
 
         when (settings.ttsProvider) {
-            io.github.zero2005x.glassesaicompanion.data.TtsProvider.EDGE_TTS -> speakWithEdge(text, settings, onAudioChunk)
+            io.github.zero2005x.glassesaicompanion.data.TtsProvider.EDGE_TTS -> {
+                tts?.stop()
+                speakWithEdge(text, settings, onAudioChunk)
+            }
             io.github.zero2005x.glassesaicompanion.data.TtsProvider.SYSTEM_TTS -> speakWithSystemTts(text, settings)
             io.github.zero2005x.glassesaicompanion.data.TtsProvider.GOOGLE_TRANSLATE_TTS -> speakWithSystemTts(text, settings)
         }
     }
 
+    /** Starts speaking an answer whose sentences arrive one by one, replacing whatever is being spoken. */
+    fun openQueue(): SpeechQueue {
+        stopSpeaking()
+        val settings = SettingsRepository.getInstance(context).getSettings()
+        val queue = SpeechQueue(onCancel = { cancelled ->
+            if (synchronized(speechLock) { activeQueue === cancelled }) stopSpeaking()
+        })
+        synchronized(speechLock) {
+            // Another caller may have started speaking since stopSpeaking().
+            dropSpeech()
+            activeQueue = queue
+            speechJob = ttsScope.launch { speakQueue(queue, settings) }
+        }
+        return queue
+    }
+
+    /** Stops speaking now and drops everything that was still to be spoken. */
+    fun stopSpeaking() {
+        interruptSpeech()
+        tts?.stop()
+    }
+
+    private fun interruptSpeech() {
+        synchronized(speechLock) { dropSpeech() }
+        currentPlayback.get()?.let { finishPlayback(it, it.player) }
+    }
+
+    /** Call with [speechLock] held. */
+    private fun dropSpeech() {
+        speechJob?.cancel()
+        speechJob = null
+        activeQueue?.sentences?.cancel()
+        activeQueue = null
+    }
+
+    // ── Sentence queue ───────────────────────────────────
+
+    private suspend fun speakQueue(
+        queue: SpeechQueue,
+        settings: io.github.zero2005x.glassesaicompanion.data.ApiSettings
+    ) = coroutineScope {
+        // The next sentence is synthesized while the current one plays, so there is no gap between them.
+        val prepared = Channel<PreparedSentence>(capacity = 1)
+        launch {
+            var useEdge = settings.ttsProvider == io.github.zero2005x.glassesaicompanion.data.TtsProvider.EDGE_TTS
+            val spokenSoFar = StringBuilder()
+            for (sentence in queue.sentences) {
+                // One "OK!" in a Chinese answer must not switch to an English voice: judge by all text so far.
+                spokenSoFar.append(sentence).append(' ')
+                val sample = spokenSoFar.toString()
+                // A Korean voice skips Han characters, which can leave nothing to say. That is no failure.
+                if (useEdge && edgeText(sentence, edgeVoice(sample, settings)).none { it.isLetterOrDigit() }) continue
+                val audio = if (useEdge) synthesizeWithEdge(sentence, sample, settings) else null
+                // After one failure the system engine takes over for good: the two must not overlap.
+                if (audio == null) useEdge = false
+                prepared.send(PreparedSentence(sentence, sample, audio))
+            }
+            prepared.close()
+        }
+        for (sentence in prepared) {
+            if (sentence.audio != null) {
+                playAudioData(sentence.audio)
+                currentPlayback.get()?.finished?.await()
+            } else {
+                // Checked under the lock so a sentence cannot slip in after stopSpeaking().
+                synchronized(speechLock) {
+                    if (activeQueue === queue) {
+                        speakWithSystemTts(sentence.text, settings, sentence.languageSample,
+                            android.speech.tts.TextToSpeech.QUEUE_ADD)
+                    }
+                }
+            }
+        }
+    }
+
+    /** Returns the encoded audio, or null when Edge TTS could not produce any. */
+    private suspend fun synthesizeWithEdge(
+        text: String,
+        languageSample: String,
+        settings: io.github.zero2005x.glassesaicompanion.data.ApiSettings
+    ): ByteArray? {
+        val voice = edgeVoice(languageSample, settings)
+        return edgeTtsClient.synthesize(
+            edgeText(text, voice),
+            voice,
+            io.github.zero2005x.glassesaicompanion.ui.formatEdgeRate(settings.ttsSpeechRate),
+            io.github.zero2005x.glassesaicompanion.ui.formatEdgePitch(settings.ttsPitch)
+        ).onFailure { err ->
+            android.util.Log.w(TAG, "Edge TTS failed: ${err.message}, falling back to system TTS")
+        }.getOrNull()?.takeIf { it.isNotEmpty() }
+    }
+
     // ── Edge TTS ─────────────────────────────────────────
+
+    private fun edgeVoice(
+        languageSample: String,
+        settings: io.github.zero2005x.glassesaicompanion.data.ApiSettings
+    ): String {
+        if (settings.ttsVoiceOverride.isNotBlank()) return settings.ttsVoiceOverride
+        val locale = try {
+            java.util.Locale.forLanguageTag(settings.speechLanguage)
+        } catch (_: Exception) { java.util.Locale.getDefault() }
+        return io.github.zero2005x.glassesaicompanion.ui.detectEdgeVoice(languageSample, locale)
+    }
+
+    /** For Korean voices, strips embedded Han characters that would be read with a Chinese accent. */
+    private fun edgeText(text: String, voice: String): String =
+        if (voice.startsWith("ko-KR")) sanitizeForTts(text, java.util.Locale.KOREAN) else text
 
     private fun speakWithEdge(text: String, settings: io.github.zero2005x.glassesaicompanion.data.ApiSettings, onAudioChunk: (ByteArray) -> Unit) {
         android.util.Log.d(TAG, "TTS engine: Edge")
-        ttsScope.launch {
+        val job = ttsScope.launch(start = CoroutineStart.LAZY) {
             try {
-                // Resolve voice
-                val voice = if (settings.ttsVoiceOverride.isNotBlank()) {
-                    settings.ttsVoiceOverride
-                } else {
-                    val locale = try {
-                        java.util.Locale.forLanguageTag(settings.speechLanguage)
-                    } catch (_: Exception) { java.util.Locale.getDefault() }
-                    io.github.zero2005x.glassesaicompanion.ui.detectEdgeVoice(text, locale)
-                }
+                val voice = edgeVoice(text, settings)
 
                 // Format rate & pitch
                 val rate = io.github.zero2005x.glassesaicompanion.ui.formatEdgeRate(settings.ttsSpeechRate)
@@ -1747,15 +1846,7 @@ class TextToSpeechService(private val context: android.content.Context) {
 
                 android.util.Log.d(TAG, "Edge TTS: voice=$voice, rate=$rate, pitch=$pitch")
 
-                // For Korean voices, strip embedded Han characters that would otherwise
-                // be read with a Chinese accent.
-                val cleanedText = if (voice.startsWith("ko-KR")) {
-                    sanitizeForTts(text, java.util.Locale.KOREAN)
-                } else {
-                    text
-                }
-
-                val result = edgeTtsClient.synthesize(cleanedText, voice, rate, pitch)
+                val result = edgeTtsClient.synthesize(edgeText(text, voice), voice, rate, pitch)
 
                 result.onSuccess { audioData ->
                     if (audioData.isNotEmpty()) {
@@ -1772,23 +1863,36 @@ class TextToSpeechService(private val context: android.content.Context) {
                     android.util.Log.w(TAG, "Edge TTS failed: ${err.message}, falling back to system TTS")
                     withContext(mainDispatcher) { speakWithSystemTts(text, settings) }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 android.util.Log.e(TAG, "Edge TTS error", e)
                 withContext(mainDispatcher) { speakWithSystemTts(text, settings) }
             }
         }
+        // Registered before it starts, so it can always be interrupted.
+        synchronized(speechLock) {
+            dropSpeech()
+            speechJob = job
+        }
+        job.start()
     }
 
     // ── System TTS ───────────────────────────────────────
 
-    private fun speakWithSystemTts(text: String, settings: io.github.zero2005x.glassesaicompanion.data.ApiSettings?) {
+    private fun speakWithSystemTts(
+        text: String,
+        settings: io.github.zero2005x.glassesaicompanion.data.ApiSettings?,
+        languageSample: String = text,
+        queueMode: Int = android.speech.tts.TextToSpeech.QUEUE_FLUSH
+    ) {
         android.util.Log.d(TAG, "TTS engine: System")
         if (!systemTtsReady || tts == null) {
             android.util.Log.e(TAG, "System TTS not ready")
             return
         }
 
-        val locale = detectLocaleForText(text)
+        val locale = detectLocaleForText(languageSample)
         val langResult = tts?.setLanguage(locale)
         if (langResult == android.speech.tts.TextToSpeech.LANG_MISSING_DATA ||
             langResult == android.speech.tts.TextToSpeech.LANG_NOT_SUPPORTED) {
@@ -1815,54 +1919,82 @@ class TextToSpeechService(private val context: android.content.Context) {
         tts?.setSpeechRate(settings?.systemTtsSpeechRate ?: 1.0f)
         tts?.setPitch(settings?.systemTtsPitch ?: 1.0f)
         val cleaned = sanitizeForTts(text, locale)
-        tts?.speak(cleaned, android.speech.tts.TextToSpeech.QUEUE_FLUSH, null, null)
+        tts?.speak(cleaned, queueMode, null, null)
     }
 
     // ── Audio playback ───────────────────────────────────
 
     internal suspend fun playAudioData(audioData: ByteArray) {
+        var tempFile: java.io.File? = null
         try {
             // Blocking disk I/O must not run on the main thread
-            val tempFile = withContext(Dispatchers.IO) {
+            val file = withContext(Dispatchers.IO) {
                 val file = java.io.File.createTempFile("tts_", ".mp3", context.cacheDir)
+                tempFile = file
                 java.io.FileOutputStream(file).use { it.write(audioData) }
                 file
             }
             withContext(mainDispatcher) {
-                android.media.MediaPlayer().apply {
-                    setDataSource(tempFile.absolutePath)
-                    setAudioAttributes(
-                        android.media.AudioAttributes.Builder()
-                            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .setUsage(android.media.AudioAttributes.USAGE_ASSISTANT)
-                            .build()
-                    )
-                    setOnCompletionListener { mp ->
-                        mp.release()
-                        if (!tempFile.delete()) {
-                            android.util.Log.w(TAG, "Failed to delete temporary TTS audio")
-                        }
-                    }
-                    setOnErrorListener { mp, _, _ ->
-                        mp.release()
-                        if (!tempFile.delete()) {
-                            android.util.Log.w(TAG, "Failed to delete temporary TTS audio after playback error")
-                        }
-                        true
-                    }
-                    prepare()
-                    start()
+                val player = android.media.MediaPlayer()
+                val playback = Playback(player, file)
+                // Registered before it starts, so an interruption from now on can release it.
+                currentPlayback.set(playback)
+                try {
+                    startPlayback(playback)
+                } catch (e: Exception) {
+                    finishPlayback(playback, player)
+                    throw e
                 }
+                if (!isActive) finishPlayback(playback, player)
             }
+        } catch (e: CancellationException) {
+            tempFile?.let(::deleteAudioFile)
+            throw e
         } catch (e: Exception) {
+            tempFile?.let(::deleteAudioFile)
             android.util.Log.e(TAG, "Failed to play audio", e)
         }
+    }
+
+    /** Interrupted playback may have deleted the file already. */
+    private fun deleteAudioFile(file: java.io.File) {
+        if (file.exists() && !file.delete()) {
+            android.util.Log.w(TAG, "Failed to delete temporary TTS audio")
+        }
+    }
+
+    private fun startPlayback(playback: Playback) {
+        playback.player.apply {
+            setDataSource(playback.file.absolutePath)
+            setAudioAttributes(
+                android.media.AudioAttributes.Builder()
+                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .setUsage(android.media.AudioAttributes.USAGE_ASSISTANT)
+                    .build()
+            )
+            setOnCompletionListener { mp -> finishPlayback(playback, mp) }
+            setOnErrorListener { mp, _, _ ->
+                finishPlayback(playback, mp)
+                true
+            }
+            prepare()
+            start()
+        }
+    }
+
+    /** Releases a clip exactly once, whether it completed, failed or was interrupted. */
+    private fun finishPlayback(playback: Playback, player: android.media.MediaPlayer) {
+        if (!playback.finished.complete(Unit)) return
+        currentPlayback.compareAndSet(playback, null)
+        player.release()
+        deleteAudioFile(playback.file)
     }
 
     // ── Lifecycle ────────────────────────────────────────
 
     fun shutdown() {
         ttsScope.cancel()
+        interruptSpeech()
         tts?.stop()
         tts?.shutdown()
         tts = null

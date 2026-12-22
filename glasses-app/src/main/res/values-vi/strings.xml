@@ -47,6 +47,7 @@
     <!-- Pagination -->
     <string name="page_indicator">%1$d / %2$d</string>
     <string name="swipe_for_more">Vuốt lên/xuống để xem thêm</string>
+    <string name="more_marker">thêm ▸</string>
     <string name="swipe_up_previous">▲ Vuốt lên - trang trước</string>
     <string name="swipe_down_next">▼ Vuốt xuống - trang sau</string>
     <string name="swipe_left_right_pages">← Vuốt để xem thêm trang →</string>

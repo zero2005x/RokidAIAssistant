@@ -27,6 +27,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.stringResource
@@ -332,8 +333,9 @@ fun GlassesMainScreen(
                     // If paginated, tap goes to next page or exits pagination on last page
                     if (uiState.currentPage < uiState.totalPages - 1) {
                         viewModel.nextPage()
-                    } else {
-                        // On last page, tap to dismiss and allow new recording
+                    } else if (!uiState.isStreaming) {
+                        // On last page, tap to dismiss and allow new recording. While the answer
+                        // is still arriving this is only the last page so far.
                         viewModel.dismissPagination()
                     }
                 } else if (uiState.isConnected) {
@@ -383,8 +385,11 @@ fun GlassesMainScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.Top
             ) {
-                if (uiState.isPaginated) {
-                    PageIndicator(uiState.currentPage + 1, uiState.totalPages)
+                if (uiState.isPaginated || uiState.isStreaming) {
+                    // Reserve its height from the first streamed word: appearing with page 2 it
+                    // would shrink the text area and reflow the page being read.
+                    PageIndicator(uiState.currentPage + 1, uiState.totalPages,
+                        Modifier.alpha(if (uiState.isPaginated) 1f else 0f))
                 } else Spacer(Modifier.width(1.dp))
                 StatusIndicator(
                     isConnected = uiState.isConnected,
@@ -407,7 +412,8 @@ fun GlassesMainScreen(
                 MainDisplayArea(
                     displayText = uiState.displayText,
                     isProcessing = uiState.isProcessing,
-                    textStyle = textStyle
+                    textStyle = textStyle,
+                    anchorTop = uiState.isStreamedAnswer
                 )
             }
             HintText(hint = uiState.hintText, modifier = Modifier.fillMaxWidth()
@@ -558,9 +564,12 @@ fun MainDisplayArea(
     isProcessing: Boolean,
     modifier: Modifier = Modifier,
     textStyle: TextStyle = TextStyle(fontSize = 22.sp, lineHeight = 30.sp,
-        fontWeight = FontWeight.Medium, textAlign = TextAlign.Center)
+        fontWeight = FontWeight.Medium, textAlign = TextAlign.Center),
+    anchorTop: Boolean = false
 ) {
-    Box(modifier.fillMaxSize().padding(horizontal = 6.dp), contentAlignment = Alignment.Center) {
+    // Centred text would move every line up each time a streamed answer gains one.
+    Box(modifier.fillMaxSize().padding(horizontal = 6.dp),
+        contentAlignment = if (anchorTop && !isProcessing) Alignment.TopCenter else Alignment.Center) {
         if (isProcessing) {
             CircularProgressIndicator(Modifier.size(32.dp), color = Color(0xFF64B5F6), strokeWidth = 3.dp)
         } else {
