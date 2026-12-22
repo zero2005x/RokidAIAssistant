@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.ActivityCompat
 import androidx.core.content.edit
@@ -56,6 +57,8 @@ data class GlassesUiState(
     val isStreaming: Boolean = false,
     // The answer on screen grew line by line, so it is anchored to the top instead of centred
     val isStreamedAnswer: Boolean = false,
+    // Streamed answer whose first text still has to be drawn, see GlassesViewModel.onAnswerDrawn
+    val undrawnStreamId: String? = null,
     // Bluetooth related
     val bluetoothState: BluetoothClientState = BluetoothClientState.DISCONNECTED,
     val connectedDeviceName: String? = null,
@@ -114,6 +117,13 @@ class GlassesViewModel(
     private var answerStream: AnswerStream? = null
     // The wearer moved on from this stream; whatever else it sends is not shown.
     private var dismissedStreamId: String? = null
+
+    /** The first text of an answer, from the moment it is in the UI state until it is drawn. */
+    private class UndrawnAnswer(val streamId: String, val seq: Int, val recordingEndedAt: Long)
+
+    // When the wearer finished asking; used up by the first text of the answer.
+    private var recordingEndedAt: Long? = null
+    private var undrawnAnswer: UndrawnAnswer? = null
 
     /** The renderer reports its actual remaining size after status and hint rows are laid out. */
     fun updateTextLayout(paginate: (String) -> List<String>) {
@@ -490,6 +500,7 @@ class GlassesViewModel(
     }
     
     fun stopRecording() {
+        recordingEndedAt = SystemClock.elapsedRealtime()
         _uiState.update { it.copy(
             isListening = false,
             isProcessing = true,
@@ -842,6 +853,29 @@ class GlassesViewModel(
             totalPages = responsePages.size,
             isPaginated = responsePages.size > 1
         ) }
+        awaitFirstDraw(delta)
+    }
+
+    /**
+     * Has the renderer confirm when the first text of the answer to the last recording is on the
+     * display. Later chunks, and answers nobody recorded a question for, are not timed.
+     */
+    private fun awaitFirstDraw(chunk: AiStreamPayload) {
+        val endedAt = recordingEndedAt ?: return
+        recordingEndedAt = null
+        undrawnAnswer = UndrawnAnswer(chunk.streamId, chunk.seq, endedAt)
+        _uiState.update { it.copy(undrawnStreamId = chunk.streamId) }
+    }
+
+    /** The renderer drew the first text of [streamId]; the phone keeps the time it took as a metric. */
+    fun onAnswerDrawn(streamId: String) {
+        val drawn = undrawnAnswer?.takeIf { it.streamId == streamId } ?: return
+        val elapsedMs = SystemClock.elapsedRealtime() - drawn.recordingEndedAt
+        undrawnAnswer = null
+        _uiState.update { it.copy(undrawnStreamId = null) }
+        viewModelScope.launch {
+            bluetoothClient.sendMessage(Message.aiStreamShown(streamId, drawn.seq, elapsedMs))
+        }
     }
 
     /** Replaces the streamed text with the complete answer, keeping the reading position. */
@@ -850,6 +884,7 @@ class GlassesViewModel(
         val stream = answerStream
         if (stream?.id != end.streamId || !stream.shown || !isAnswerOnScreen()) {
             handleAiResponseText(Message.aiResponseText(end.text))
+            awaitFirstDraw(end)
             return
         }
         answerStream = null
@@ -988,12 +1023,14 @@ class GlassesViewModel(
     private fun resetPagination() {
         fullAiResponse = ""
         responsePages = emptyList()
+        undrawnAnswer = null
         _uiState.update { it.copy(
             currentPage = 0,
             totalPages = 1,
             isPaginated = false,
             isStreaming = false,
-            isStreamedAnswer = false
+            isStreamedAnswer = false,
+            undrawnStreamId = null
         ) }
     }
 

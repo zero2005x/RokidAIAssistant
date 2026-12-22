@@ -227,6 +227,44 @@ class DecisionRouterTest {
     }
 
     @Test
+    fun streamReplyTimesTheFirstTextAcrossAFailedModel() = runBlocking {
+        serverRule.server.enqueue(MockResponse(body = decision("fast", 0.92, 0.88)))
+        val router = DecisionRouter(
+            jevEndpoint = serverRule.server.url("/v1/systemone").toString(),
+            serviceFactory = { selected ->
+                if (selected.aiProvider == AiProvider.ANTHROPIC) {
+                    // Its text is held back and never shown, so it does not count as the first text.
+                    StreamingFakeService(selected.aiProvider, listOf(
+                        AiStreamEvent.TextDelta("Error: "),
+                        AiStreamEvent.Error(ProviderErrorKind.RATE_LIMIT, "rate limited", 429)
+                    )) { Thread.sleep(40) }
+                } else {
+                    // The first chunk is held back because it could still become an error text.
+                    StreamingFakeService(selected.aiProvider, listOf(
+                        AiStreamEvent.TextDelta("E"), AiStreamEvent.TextDelta("asy"), AiStreamEvent.Completed("Easy")
+                    )) { Thread.sleep(40) }
+                }
+            }
+        )
+        val settings = ApiSettings(
+            aiProvider = AiProvider.GEMINI, geminiApiKey = "primary", jevApiKey = "decision-key",
+            decisionRoutingEnabled = true, anthropicApiKey = "fast-key",
+            fastRoutingModel = RoutingModel(AiProvider.ANTHROPIC, "claude-haiku-4-5")
+        )
+        var beforeFirstDeltaMs = Long.MAX_VALUE
+        val started = System.nanoTime()
+
+        val result = router.streamReply("Quick question", settings) {
+            // Generation started after streamReply did, so its time to first text cannot be longer.
+            beforeFirstDeltaMs = minOf(beforeFirstDeltaMs, (System.nanoTime() - started) / 1_000_000)
+        }
+
+        assertEquals("fallback", result.code)
+        assertTrue("${result.firstTextMs}", result.firstTextMs!! in 75..beforeFirstDeltaMs)
+        assertEquals(null, router.reply("Quick question", settings.copy(decisionRoutingEnabled = false)).firstTextMs)
+    }
+
+    @Test
     fun streamReplyAbortsWithoutFallbackStitchWhenStreamFailsMidAnswer() = runBlocking {
         serverRule.server.enqueue(MockResponse(body = decision("fast", 0.92, 0.88)))
         val deltas = mutableListOf<String>()

@@ -15,6 +15,7 @@ class RoutingMetricsRecorder(
      * @param receivedAt when the question arrived
      * @param answeredAt when the answer was sent; falls back to now
      * @param sentToGlasses whether the answer was pushed to the glasses (decides the page estimate)
+     * @return the id of the new row, for [recordFirstText]
      */
     suspend fun record(
         source: String,
@@ -23,12 +24,19 @@ class RoutingMetricsRecorder(
         receivedAt: Long,
         answerChars: Int,
         sentToGlasses: Boolean,
-        answeredAt: Long = clock()
-    ) {
+        answeredAt: Long = clock(),
+        speechRecognitionMs: Long? = null
+    ): Long {
         val metric = toMetric(source, settings, reply, receivedAt, answeredAt, answerChars, sentToGlasses)
+            .copy(speechRecognitionMs = speechRecognitionMs)
         dao.markAskedAgain(receivedAt, ASKED_AGAIN_WINDOW_MS)
-        dao.insert(metric)
+        val id = dao.insert(metric)
         pruneExpired()
+        return id
+    }
+
+    suspend fun recordFirstText(id: Long, timeToFirstTextMs: Long, bluetoothMs: Long?) {
+        dao.setFirstText(id, timeToFirstTextMs, bluetoothMs)
     }
 
     suspend fun pruneExpired(): Int = dao.deleteOlderThan(clock() - TimeUnit.DAYS.toMillis(RETENTION_DAYS))
@@ -60,7 +68,8 @@ class RoutingMetricsRecorder(
             modelId = reply.modelId,
             totalMs = (answeredAt - receivedAt).coerceAtLeast(0),
             answerChars = answerChars,
-            glassesPageCount = estimatePages(answerChars).takeIf { sentToGlasses && reply.error == null }
+            glassesPageCount = estimatePages(answerChars).takeIf { sentToGlasses && reply.error == null },
+            modelFirstTextMs = reply.firstTextMs
         )
 
         fun estimatePages(chars: Int): Int =

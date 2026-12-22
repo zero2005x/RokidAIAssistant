@@ -25,7 +25,7 @@ We perform optional difficulty-based model routing in `DecisionRouter` **before*
    - If routing is disabled, times out, errors, returns `uncertain`, maps to an empty or unconfigured slot (`fastRoutingModel`, `balancedRoutingModel`, `qualityRoutingModel`), or if the chosen slot's generation call fails, `DecisionRouter` falls back to the user's primary model (`RoutingModel(settings.aiProvider, settings.getCurrentModelId())`). A failed decision backend never silently switches to another decision backend.
    - Because consecutive turns in one conversation may be answered by different providers, `DecisionRouter` seeds the last 10 text turns from Room (`BaseAiService.seedHistory`) before each generation call.
 5. **On-device routing metrics (`RoutingMetricsRecorder`):**
-   - Each answered question records one local `RoutingMetricEntity` row (`decision_latency_ms`, `tier`, `reason_code`, `provider`, `model_id`, `total_ms`, `answer_chars`, `glasses_page_count`, `asked_again_within_30s`, `time_to_first_text_ms`), pruned after 60 days and exportable only by the user as CSV.
+   - Each answered question records one local `RoutingMetricEntity` row (`decision_latency_ms`, `tier`, `reason_code`, `provider`, `model_id`, `total_ms`, `answer_chars`, `glasses_page_count`, `asked_again_within_30s`, `time_to_first_text_ms` and its parts, see [ADR 0007](0007-streaming-to-the-glasses.md)), pruned after 60 days and exportable only by the user as CSV.
 
 ## Consequences
 
