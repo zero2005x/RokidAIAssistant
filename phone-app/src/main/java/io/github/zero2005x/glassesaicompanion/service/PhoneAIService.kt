@@ -1948,11 +1948,18 @@ class TextToSpeechService(private val context: android.content.Context) {
                 if (!isActive) finishPlayback(playback, player)
             }
         } catch (e: CancellationException) {
-            tempFile?.delete()
+            tempFile?.let(::deleteAudioFile)
             throw e
         } catch (e: Exception) {
-            tempFile?.delete()
+            tempFile?.let(::deleteAudioFile)
             android.util.Log.e(TAG, "Failed to play audio", e)
+        }
+    }
+
+    /** Interrupted playback may have deleted the file already. */
+    private fun deleteAudioFile(file: java.io.File) {
+        if (file.exists() && !file.delete()) {
+            android.util.Log.w(TAG, "Failed to delete temporary TTS audio")
         }
     }
 
@@ -1980,9 +1987,7 @@ class TextToSpeechService(private val context: android.content.Context) {
         if (!playback.finished.complete(Unit)) return
         currentPlayback.compareAndSet(playback, null)
         player.release()
-        if (!playback.file.delete()) {
-            android.util.Log.w(TAG, "Failed to delete temporary TTS audio")
-        }
+        deleteAudioFile(playback.file)
     }
 
     // ── Lifecycle ────────────────────────────────────────

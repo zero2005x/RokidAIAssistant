@@ -180,7 +180,7 @@ class DecisionRouter(
             )
             val response = service.chat(preparePrompt(service, question, history))
             val serviceError = (service as? ChatErrorSource)?.lastChatError
-            if (serviceError != null || response.isBlank() || response.startsWith("Error:", ignoreCase = true)) {
+            if (serviceError != null || response.isBlank() || response.startsWith(ERROR_PREFIX, ignoreCase = true)) {
                 ChatAttempt(error = serviceError ?: response.ifBlank { "empty_response" })
             } else ChatAttempt(text = response)
         } catch (e: CancellationException) {
@@ -247,7 +247,7 @@ class DecisionRouter(
             when {
                 serviceError != null -> StreamAttempt(error = serviceError, emittedDelta = emittedDelta)
                 finalAnswer == null -> StreamAttempt(error = "incomplete_stream", emittedDelta = emittedDelta)
-                finalAnswer.isBlank() || finalAnswer.startsWith("Error:", ignoreCase = true) ->
+                finalAnswer.isBlank() || finalAnswer.startsWith(ERROR_PREFIX, ignoreCase = true) ->
                     StreamAttempt(error = finalAnswer.ifBlank { "empty_response" }, emittedDelta = emittedDelta)
                 else -> StreamAttempt(text = finalAnswer, emittedDelta = emittedDelta)
             }
