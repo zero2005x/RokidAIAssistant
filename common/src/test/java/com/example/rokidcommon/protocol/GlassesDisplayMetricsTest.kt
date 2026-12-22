@@ -44,4 +44,24 @@ class GlassesDisplayMetricsTest {
         assertNull(GlassesDisplayMetrics.fromJson("{not json"))
         assertNull(GlassesDisplayMetrics.fromJson("""{"widthPx":"wide","heightPx":640,"density":1,"fontScale":1}"""))
     }
+
+    @Test fun capabilityFlagsAdvertiseSppCameraAndStreamingWithLegacyFallback() {
+        val metrics = GlassesDisplayMetrics(480, 640, 1.5f, 1.2f)
+        val modern = metrics.toJson()
+        assertTrue(GlassesDisplayMetrics.supportsSppCamera(modern))
+        assertTrue(GlassesDisplayMetrics.supportsTextStreaming(modern))
+
+        val withoutStreaming = metrics.toJson(textStreaming = false)
+        assertTrue(GlassesDisplayMetrics.supportsSppCamera(withoutStreaming))
+        assertFalse(GlassesDisplayMetrics.supportsTextStreaming(withoutStreaming))
+
+        val legacy = json()
+        assertFalse(GlassesDisplayMetrics.supportsSppCamera(legacy))
+        assertFalse(GlassesDisplayMetrics.supportsTextStreaming(legacy))
+
+        for (bad in listOf(null, "", "{not json")) {
+            assertFalse(GlassesDisplayMetrics.supportsSppCamera(bad))
+            assertFalse(GlassesDisplayMetrics.supportsTextStreaming(bad))
+        }
+    }
 }

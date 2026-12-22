@@ -51,6 +51,9 @@ class BluetoothSppClient(
         // Message delimiter
         private const val MESSAGE_DELIMITER = "\n"
         private const val MAX_INCOMING_BUFFER_BYTES = 4 * 1024 * 1024
+
+        private fun formatTypeCode(code: Int): String =
+            if (code >= 0) "0x%02X (%d)".format(java.util.Locale.US, code, code) else code.toString()
     }
     
     private val bluetoothAdapter: BluetoothAdapter? by lazy {
@@ -527,7 +530,16 @@ class BluetoothSppClient(
         
         try {
             val json = JSONObject(jsonContent)
-            val typeValue = json.optInt("type", -1)
+            if (!json.has("type")) {
+                Log.w(TAG, "Ignoring JSON message without type field")
+                return
+            }
+            val typeValue = json.getInt("type")
+            val type = MessageType.fromCode(typeValue)
+            if (type == null) {
+                Log.w(TAG, "Ignoring unknown message type: ${formatTypeCode(typeValue)}")
+                return
+            }
             val payload = if (json.has("payload")) json.getString("payload") else null
             
             // Handle binaryData (Base64 encoded)
@@ -539,22 +551,19 @@ class BluetoothSppClient(
                 }
             } else null
             
-            val type = MessageType.fromCode(typeValue)
-            if (type != null) {
-                // Handle HEARTBEAT_ACK internally to reset missed heartbeat counter
-                if (type == MessageType.HEARTBEAT_ACK) {
-                    onHeartbeatAckReceived()
-                }
-                
-                val message = Message(
-                    type = type,
-                    payload = payload,
-                    binaryData = binaryData
-                )
-                
-                Log.d(TAG, "Received message: $type, payload: $payload")
-                _messageFlow.emit(message)
+            // Handle HEARTBEAT_ACK internally to reset missed heartbeat counter
+            if (type == MessageType.HEARTBEAT_ACK) {
+                onHeartbeatAckReceived()
             }
+            
+            val message = Message(
+                type = type,
+                payload = payload,
+                binaryData = binaryData
+            )
+            
+            Log.d(TAG, "Received message: $type, payload: $payload")
+            _messageFlow.emit(message)
             
         } catch (e: Exception) {
             // Only log if it looked like JSON but failed to parse

@@ -40,6 +40,8 @@ class MessageTypeTest {
         assertThat(MessageType.AI_RESPONSE_TEXT.code).isEqualTo(0x21)
         assertThat(MessageType.AI_RESPONSE_TTS.code).isEqualTo(0x22)
         assertThat(MessageType.USER_TRANSCRIPT.code).isEqualTo(0x23)
+        assertThat(MessageType.AI_STREAM_DELTA.code).isEqualTo(0x24)
+        assertThat(MessageType.AI_STREAM_END.code).isEqualTo(0x25)
         assertThat(MessageType.AI_ERROR.code).isEqualTo(0x2F)
     }
 
@@ -100,8 +102,8 @@ class MessageTypeTest {
     @Test
     fun `total enum count matches expected`() {
         // Test: total number of MessageType entries
-        // Connection(5) + Voice(6) + AI(5) + Display(4) + Photo(8) + Live(4) + System(3) = 35
-        assertThat(MessageType.entries.size).isEqualTo(35)
+        // Connection(5) + Voice(6) + AI(7) + Display(4) + Photo(8) + Live(4) + System(3) = 37
+        assertThat(MessageType.entries.size).isEqualTo(37)
     }
 
     // ==================== fromCode() ====================

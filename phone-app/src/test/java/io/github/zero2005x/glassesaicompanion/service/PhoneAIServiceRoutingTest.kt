@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 package io.github.zero2005x.glassesaicompanion.service
 
+import com.example.rokidcommon.protocol.AiStreamPayload
 import com.example.rokidcommon.protocol.GlassesDisplayMetrics
 import com.example.rokidcommon.protocol.Message
 import com.example.rokidcommon.protocol.MessageType
 import io.github.zero2005x.glassesaicompanion.R
 import io.github.zero2005x.glassesaicompanion.ai.catalog.ProviderApiException
+import io.github.zero2005x.glassesaicompanion.ai.catalog.ProviderErrorKind
 import io.github.zero2005x.glassesaicompanion.data.AiProvider
 import io.github.zero2005x.glassesaicompanion.data.ApiSettings
 import io.github.zero2005x.glassesaicompanion.data.AvailableModels
@@ -15,6 +17,7 @@ import io.github.zero2005x.glassesaicompanion.data.db.ConversationRepository
 import io.github.zero2005x.glassesaicompanion.data.db.MessageRole
 import io.github.zero2005x.glassesaicompanion.data.db.RecordingRepository
 import io.github.zero2005x.glassesaicompanion.service.ai.AiServiceProvider
+import io.github.zero2005x.glassesaicompanion.service.ai.AiStreamEvent
 import io.github.zero2005x.glassesaicompanion.service.ai.ChatErrorSource
 import io.github.zero2005x.glassesaicompanion.service.ai.RoutedReply
 import io.github.zero2005x.glassesaicompanion.service.cxr.CxrGlassesBridge
@@ -31,6 +34,8 @@ import io.mockk.verify
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
@@ -140,6 +145,7 @@ class PhoneAIServiceRoutingTest {
         verify { cxr.onSppDisconnected() }
         assertThat(pending.isCancelled).isTrue()
         assertThat(get<Boolean>("companionCamera")).isTrue()
+        assertThat(get<Boolean>("companionStreaming")).isTrue()
     }
 
     @Test
@@ -156,6 +162,7 @@ class PhoneAIServiceRoutingTest {
         verify(exactly = 0) { cxr.onSppDisconnected() }
         assertThat(pending.isCancelled).isFalse()
         assertThat(get<Boolean>("companionCamera")).isFalse()
+        assertThat(get<Boolean>("companionStreaming")).isFalse()
     }
 
     @Test
@@ -315,6 +322,123 @@ class PhoneAIServiceRoutingTest {
         coVerify(exactly = 0) {
             repo.addAssistantMessage(any(), any(), any(), any(), any(), any())
         }
+    }
+
+    @Test
+    fun `a spoken question streams deltas and end marker when glasses advertise streaming`() = runBlocking {
+        val repo = mockk<ConversationRepository>(relaxed = true)
+        val recordings = mockk<RecordingRepository>(relaxed = true)
+        val tts = mockk<TextToSpeechService>(relaxed = true)
+        val speech = mockk<AiServiceProvider>(relaxed = true)
+        coEvery { speech.transcribe(any(), any()) } returns SpeechResult.Success("stream it")
+        set("aiService", Streaming(listOf(
+            AiStreamEvent.TextDelta("**Hello** "),
+            AiStreamEvent.TextDelta(""),
+            AiStreamEvent.TextDelta("world!"),
+            AiStreamEvent.Completed("**Hello** world!")
+        )))
+        set("speechService", speech)
+        set("conversationRepository", repo)
+        set("recordingRepository", recordings)
+        set("ttsService", tts)
+        set("currentVoiceConversationId", "voice-1")
+        call<Unit>("handleGlassesMessage", Message(
+            type = MessageType.DISPLAY_METRICS,
+            payload = GlassesDisplayMetrics(480, 640, 1.5f, 1.0f).toJson()
+        ))
+        toGlasses.clear()
+        val seen = mutableListOf<Message>()
+        val collector = collectConversation(seen)
+
+        call<Unit>("processVoiceData", ByteArray(2_000))
+        collector.cancel()
+
+        assertThat(toGlasses.map { it.type }).containsExactly(
+            MessageType.AI_PROCESSING,
+            MessageType.USER_TRANSCRIPT,
+            MessageType.AI_PROCESSING,
+            MessageType.AI_STREAM_DELTA,
+            MessageType.AI_STREAM_DELTA,
+            MessageType.AI_STREAM_END
+        ).inOrder()
+        val d0 = AiStreamPayload.fromJson(toGlasses[3].payload)!!
+        val d1 = AiStreamPayload.fromJson(toGlasses[4].payload)!!
+        val end = AiStreamPayload.fromJson(toGlasses[5].payload)!!
+        assertThat(d0).isEqualTo(AiStreamPayload(d0.streamId, 0, "**Hello** "))
+        assertThat(d1).isEqualTo(AiStreamPayload(d0.streamId, 1, "world!"))
+        assertThat(end).isEqualTo(AiStreamPayload(d0.streamId, 2, "Hello world!"))
+        assertThat(seen.last().type).isEqualTo(MessageType.AI_RESPONSE_TEXT)
+        assertThat(seen.last().payload).isEqualTo("Hello world!")
+        verify { tts.speak("Hello world!", any()) }
+    }
+
+    @Test
+    fun `a spoken question keeps the whole-answer fallback when glasses do not advertise streaming`() = runBlocking {
+        val speech = mockk<AiServiceProvider>(relaxed = true)
+        coEvery { speech.transcribe(any(), any()) } returns SpeechResult.Success("fallback please")
+        set("aiService", Streaming(listOf(
+            AiStreamEvent.TextDelta("**Hello** "),
+            AiStreamEvent.TextDelta("legacy!"),
+            AiStreamEvent.Completed("**Hello** legacy!")
+        )))
+        set("speechService", speech)
+        call<Unit>("handleGlassesMessage", Message(
+            type = MessageType.DISPLAY_METRICS,
+            payload = GlassesDisplayMetrics(480, 640, 1.5f, 1.0f).toJson(textStreaming = false)
+        ))
+        toGlasses.clear()
+
+        call<Unit>("processVoiceData", ByteArray(2_000))
+
+        assertThat(toGlasses.none { it.type == MessageType.AI_STREAM_DELTA || it.type == MessageType.AI_STREAM_END }).isTrue()
+        assertThat(toGlasses.last().type).isEqualTo(MessageType.AI_RESPONSE_TEXT)
+        assertThat(toGlasses.last().payload).isEqualTo("Hello legacy!")
+    }
+
+    @Test
+    fun `a mid-stream error sends AI_ERROR and never commits or speaks partial answers`() = runBlocking {
+        val repo = mockk<ConversationRepository>(relaxed = true)
+        val recordings = mockk<RecordingRepository>(relaxed = true)
+        val tts = mockk<TextToSpeechService>(relaxed = true)
+        val speech = mockk<AiServiceProvider>(relaxed = true)
+        coEvery { speech.transcribe(any(), any()) } returns SpeechResult.Success("will fail")
+        set("aiService", Streaming(listOf(
+            AiStreamEvent.TextDelta("Half answer "),
+            AiStreamEvent.Error(ProviderErrorKind.SERVICE_UNAVAILABLE, "connection reset", 503)
+        )))
+        set("speechService", speech)
+        set("conversationRepository", repo)
+        set("recordingRepository", recordings)
+        set("ttsService", tts)
+        set("currentVoiceConversationId", "voice-1")
+        set("companionStreaming", true)
+
+        call<Unit>("processVoiceData", ByteArray(2_000))
+
+        assertThat(toGlasses.none { it.type == MessageType.AI_STREAM_END || it.type == MessageType.AI_RESPONSE_TEXT }).isTrue()
+        assertThat(toGlasses.last().type).isEqualTo(MessageType.AI_ERROR)
+        assertThat(toGlasses.last().payload).isEqualTo(RoutingReason.failure(service, "connection reset"))
+        coVerify(exactly = 0) { repo.addAssistantMessage(any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) { recordings.saveGlassesRecording(any(), any(), any(), any(), any(), any()) }
+        verify(exactly = 0) { tts.speak(any(), any()) }
+    }
+
+    @Test
+    fun `a markdown-only answer that cleans to blank goes out as AI_ERROR`() = runBlocking {
+        val speech = mockk<AiServiceProvider>(relaxed = true)
+        coEvery { speech.transcribe(any(), any()) } returns SpeechResult.Success("code block only")
+        set("aiService", Streaming(listOf(
+            AiStreamEvent.TextDelta("```ignored```"),
+            AiStreamEvent.Completed("```ignored```")
+        )))
+        set("speechService", speech)
+        set("companionStreaming", true)
+
+        call<Unit>("processVoiceData", ByteArray(2_000))
+
+        assertThat(toGlasses.none { it.type == MessageType.AI_STREAM_END }).isTrue()
+        assertThat(toGlasses.last().type).isEqualTo(MessageType.AI_ERROR)
+        assertThat(toGlasses.last().payload).isEqualTo(RoutingReason.failure(service, "empty_response"))
     }
 
     // ==================== Phone recordings ====================
@@ -478,6 +602,18 @@ class PhoneAIServiceRoutingTest {
             SpeechResult.Error("unsupported")
         override suspend fun chat(userMessage: String): String = "unused"
         override suspend fun analyzeImage(imageData: ByteArray, prompt: String): String = description
+        override fun clearHistory() = Unit
+    }
+
+    private class Streaming(private val events: List<AiStreamEvent>) : AiServiceProvider {
+        override val provider = AiProvider.GEMINI
+        override suspend fun transcribe(pcmAudioData: ByteArray, languageCode: String): SpeechResult =
+            SpeechResult.Error("unsupported")
+        override fun streamChat(userMessage: String): Flow<AiStreamEvent> = flow {
+            for (event in events) emit(event)
+        }
+        override suspend fun chat(userMessage: String): String = error("chat() should not be used on streaming path")
+        override suspend fun analyzeImage(imageData: ByteArray, prompt: String): String = "unsupported"
         override fun clearHistory() = Unit
     }
 }

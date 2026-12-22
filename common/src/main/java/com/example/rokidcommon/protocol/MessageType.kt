@@ -25,6 +25,8 @@ enum class MessageType(val code: Int) {
     AI_RESPONSE_TEXT(0x21),      // Phone -> Glasses: Text response
     AI_RESPONSE_TTS(0x22),       // Phone -> Glasses: TTS audio
     USER_TRANSCRIPT(0x23),       // Internal: User speech recognition result (for syncing to phone UI)
+    AI_STREAM_DELTA(0x24),       // Phone -> Glasses: Incremental streaming answer text delta
+    AI_STREAM_END(0x25),         // Phone -> Glasses: End-of-answer marker carrying full text
     AI_ERROR(0x2F),              // Phone -> Glasses: Error message
     
     // Display control (0x30-0x3F)

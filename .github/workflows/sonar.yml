@@ -20,22 +20,22 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           fetch-depth: 0 # Full history required for accurate blame & new-code detection
 
       - name: Set up JDK 21
         id: setup-java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           java-version: "21"
           distribution: "temurin"
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v5
 
       - name: Cache SonarCloud packages
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.sonar/cache
           key: ${{ runner.os }}-sonar
@@ -85,6 +85,12 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          auth_check="$(curl -fsSL -H "Authorization: Bearer ${SONAR_TOKEN}" https://sonarcloud.io/api/authentication/validate || true)"
+          if [[ "${auth_check}" != *'"valid":true'* ]]; then
+            echo "::error::SONAR_TOKEN failed SonarCloud authentication (expired or invalid). Rotate SONAR_TOKEN at https://sonarcloud.io/account/security and update GitHub Repository Secrets."
+            exit 1
+          fi
+
           for attempt in 1 2 3; do
             if ./gradlew --no-daemon sonar --info; then
               exit 0
@@ -101,7 +107,7 @@ jobs:
 
       - name: Upload test, lint, and coverage reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: verification-reports
           path: |

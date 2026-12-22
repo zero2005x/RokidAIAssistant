@@ -59,6 +59,11 @@ interface AiServiceProvider {
             emit(AiStreamEvent.Error(ProviderErrorKind.UNKNOWN, e.message ?: "chat failed"))
             return@flow
         }
+        val serviceError = (this@AiServiceProvider as? ChatErrorSource)?.lastChatError
+        if (serviceError != null || text.isBlank() || text.startsWith("Error:", ignoreCase = true)) {
+            emit(AiStreamEvent.Error(ProviderErrorKind.UNKNOWN, serviceError ?: text.ifBlank { "empty_response" }))
+            return@flow
+        }
         emit(AiStreamEvent.TextDelta(text))
         emit(AiStreamEvent.Completed(text))
     }

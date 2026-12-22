@@ -107,6 +107,8 @@ class PhoneAIService : Service() {
     private var pendingCxrInit: kotlinx.coroutines.Job? = null
     // True when the glasses app takes photos over the SPP link, so the SDK link is not needed
     private var companionCamera = false
+    // True when the connected glasses advertise incremental answer streaming in DISPLAY_METRICS
+    private var companionStreaming = false
     
     // Gemini Live session (real-time bidirectional voice)
     private var liveSession: GeminiLiveSession? = null
@@ -283,6 +285,7 @@ class PhoneAIService : Service() {
                         
                         pendingCxrInit?.cancel()
                         companionCamera = false
+                        companionStreaming = false
                         // Negotiate the companion transport before initializing the legacy CXR path.
                         if (state == BluetoothConnectionState.CONNECTED) {
                             val applied = SettingsRepository.getInstance(this@PhoneAIService)
@@ -525,11 +528,12 @@ class PhoneAIService : Service() {
                 val metrics = com.example.rokidcommon.protocol.GlassesDisplayMetrics.fromJson(message.payload)
                 if (metrics != null) {
                     SettingsRepository.getInstance(this).updateGlassesDisplayMetrics(metrics)
-                    if (org.json.JSONObject(message.payload.orEmpty()).optString("cameraTransport") == "spp") {
+                    companionStreaming = com.example.rokidcommon.protocol.GlassesDisplayMetrics.supportsTextStreaming(message.payload)
+                    if (com.example.rokidcommon.protocol.GlassesDisplayMetrics.supportsSppCamera(message.payload)) {
                         companionCamera = true
                         pendingCxrInit?.cancel()
                         cxrBridge?.onSppDisconnected()
-                        Log.d(TAG, "Companion camera transport: SPP; display ${metrics.widthPx}x${metrics.heightPx}")
+                        Log.d(TAG, "Companion camera transport: SPP; streaming=$companionStreaming; display ${metrics.widthPx}x${metrics.heightPx}")
                     }
                 }
             }
@@ -800,9 +804,16 @@ class PhoneAIService : Service() {
             // 4. Notify thinking
             bluetoothManager?.sendMessage(Message.aiProcessing(getString(R.string.thinking)))
             
-            // 5. AI conversation (using main AI service)
-            Log.d(TAG, "Getting AI response...")
-            val routedReply = replyToTranscript(transcript, settings)
+            // 5. AI conversation (decision routing runs before generation, then streamChat)
+            val streamToGlasses = companionStreaming
+            val streamId = java.util.UUID.randomUUID().toString()
+            var deltaSeq = 0
+            Log.d(TAG, "Getting AI response (streamToGlasses=$streamToGlasses)...")
+            val routedReply = streamReplyToTranscript(transcript, settings) { delta ->
+                if (streamToGlasses) {
+                    bluetoothManager?.sendMessage(Message.aiStreamDelta(streamId, deltaSeq++, delta))
+                }
+            }
             if (routedReply.error != null) {
                 val errorText = io.github.zero2005x.glassesaicompanion.data.RoutingReason.failure(this, routedReply.error)
                 bluetoothManager?.sendMessage(Message.aiError(errorText))
@@ -814,11 +825,29 @@ class PhoneAIService : Service() {
 
             // Clean markdown formatting for better display on glasses
             val aiResponse = cleanMarkdown(rawAiResponse)
+            if (aiResponse.isBlank()) {
+                val errorText = io.github.zero2005x.glassesaicompanion.data.RoutingReason.failure(this, "empty_response")
+                bluetoothManager?.sendMessage(Message.aiError(errorText))
+                ServiceBridge.emitConversation(Message(type = MessageType.AI_ERROR, payload = errorText))
+                recordRoutingMetric(
+                    RoutingMetricSource.GLASSES_VOICE,
+                    settings,
+                    routedReply.copy(text = "", error = "empty_response", code = DecisionRouter.CODE_FAILED),
+                    receivedAt,
+                    0,
+                    true
+                )
+                return
+            }
             
-            Log.d(TAG, "AI response completed (${aiResponse.length} characters)")
+            Log.d(TAG, "AI response completed (${aiResponse.length} characters, streamed=$streamToGlasses, deltas=$deltaSeq)")
             
-            // 6. Send AI response to glasses and phone UI
-            bluetoothManager?.sendMessage(Message.aiResponseText(aiResponse))
+            // 6. Send AI response to glasses (end-of-stream marker when negotiated, whole answer otherwise) and phone UI
+            if (streamToGlasses) {
+                bluetoothManager?.sendMessage(Message.aiStreamEnd(streamId, deltaSeq, aiResponse))
+            } else {
+                bluetoothManager?.sendMessage(Message.aiResponseText(aiResponse))
+            }
             
             ServiceBridge.emitConversation(Message(
                 type = MessageType.AI_RESPONSE_TEXT,
@@ -1330,8 +1359,8 @@ class PhoneAIService : Service() {
     /**
      * Save AI response to database
      */
-    private suspend fun replyToTranscript(transcript: String, settings: ApiSettings): RoutedReply {
-        val history = currentVoiceConversationId?.let { id ->
+    private suspend fun voiceConversationHistory(transcript: String): List<Pair<String, String>> =
+        currentVoiceConversationId?.let { id ->
             conversationRepository?.getMessagesForConversationSync(id)
                 ?.let { messages ->
                     if (messages.lastOrNull()?.role == MessageRole.USER &&
@@ -1341,7 +1370,17 @@ class PhoneAIService : Service() {
                 ?.takeLast(10)
                 ?.map { (if (it.role == MessageRole.ASSISTANT) "assistant" else "user") to it.content }
         }.orEmpty()
-        return decisionRouter.reply(transcript, settings, history, aiService)
+
+    private suspend fun replyToTranscript(transcript: String, settings: ApiSettings): RoutedReply {
+        return decisionRouter.reply(transcript, settings, voiceConversationHistory(transcript), aiService)
+    }
+
+    private suspend fun streamReplyToTranscript(
+        transcript: String,
+        settings: ApiSettings,
+        onTextDelta: suspend (String) -> Unit = {}
+    ): RoutedReply {
+        return decisionRouter.streamReply(transcript, settings, voiceConversationHistory(transcript), aiService, onTextDelta)
     }
 
     /** Writes the routing-metrics row for one question; a failure here never affects the answer. */

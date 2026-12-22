@@ -110,6 +110,16 @@ data class Message(
 
         // Alias for compatibility with older/newer call sites
         fun aiResponse(text: String) = aiResponseText(text)
+
+        fun aiStreamDelta(streamId: String, seq: Int, delta: String) = Message(
+            type = MessageType.AI_STREAM_DELTA,
+            payload = AiStreamPayload(streamId = streamId, seq = seq, text = delta).toJson()
+        )
+
+        fun aiStreamEnd(streamId: String, seq: Int, fullText: String) = Message(
+            type = MessageType.AI_STREAM_END,
+            payload = AiStreamPayload(streamId = streamId, seq = seq, text = fullText).toJson()
+        )
         
         fun aiResponseTts(audioData: ByteArray) = Message(
             type = MessageType.AI_RESPONSE_TTS,

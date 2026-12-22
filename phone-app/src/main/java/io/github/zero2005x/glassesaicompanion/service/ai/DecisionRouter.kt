@@ -54,12 +54,16 @@ class DecisionRouter(
     private val decisionClient = client.newBuilder().callTimeout(3500, TimeUnit.MILLISECONDS)
         .followRedirects(false).followSslRedirects(false).build()
 
-    suspend fun reply(
-        question: String,
-        settings: ApiSettings,
-        history: List<Pair<String, String>> = emptyList(),
-        primaryService: AiServiceProvider? = null
-    ): RoutedReply {
+    private data class RoutingSelection(
+        val primary: RoutingModel,
+        val selected: RoutingModel,
+        val code: String,
+        val reason: String,
+        val tier: String?,
+        val decisionMs: Long?
+    )
+
+    private suspend fun selectModel(question: String, settings: ApiSettings): RoutingSelection {
         val primary = RoutingModel(settings.aiProvider, settings.getCurrentModelId())
         val decisionStarted = System.nanoTime()
         val decision = if (settings.decisionRoutingEnabled) decide(question, settings) else null
@@ -87,23 +91,79 @@ class DecisionRouter(
                 ((decision?.second ?: 0.0) * 100).toInt())
             else -> RoutingReason.encode(code)
         }
+        return RoutingSelection(primary, selected, code, reason, tier, decisionMs)
+    }
+
+    suspend fun reply(
+        question: String,
+        settings: ApiSettings,
+        history: List<Pair<String, String>> = emptyList(),
+        primaryService: AiServiceProvider? = null
+    ): RoutedReply {
+        val selection = selectModel(question, settings)
         fun reply(text: String, model: RoutingModel, why: String, whyCode: String, error: String? = null) =
-            RoutedReply(text, model.provider, model.modelId, why, error, whyCode, tier, decisionMs)
-        val text = tryChat(selected, question, settings, history,
-            if (selected == primary) primaryService else null)
-        if (text.error == null) return reply(text.text.orEmpty(), selected, reason, code)
-        if (selected != primary) {
-            val fallback = tryChat(primary, question, settings, history, primaryService)
+            RoutedReply(text, model.provider, model.modelId, why, error, whyCode, selection.tier, selection.decisionMs)
+        val text = tryChat(selection.selected, question, settings, history,
+            if (selection.selected == selection.primary) primaryService else null)
+        if (text.error == null) return reply(text.text.orEmpty(), selection.selected, selection.reason, selection.code)
+        if (selection.selected != selection.primary) {
+            val fallback = tryChat(selection.primary, question, settings, history, primaryService)
             if (fallback.error == null) {
-                return reply(fallback.text.orEmpty(), primary,
-                    RoutingReason.encode(CODE_FALLBACK, model = "${selected.provider.name} / ${selected.modelId}"), CODE_FALLBACK)
+                return reply(fallback.text.orEmpty(), selection.primary,
+                    RoutingReason.encode(CODE_FALLBACK, model = "${selection.selected.provider.name} / ${selection.selected.modelId}"), CODE_FALLBACK)
             }
-            return reply("", primary, RoutingReason.encode(CODE_FAILED), CODE_FAILED, fallback.error)
+            return reply("", selection.primary, RoutingReason.encode(CODE_FAILED), CODE_FAILED, fallback.error)
         }
-        return reply("", primary, RoutingReason.encode(CODE_FAILED), CODE_FAILED, text.error)
+        return reply("", selection.primary, RoutingReason.encode(CODE_FAILED), CODE_FAILED, text.error)
+    }
+
+    suspend fun streamReply(
+        question: String,
+        settings: ApiSettings,
+        history: List<Pair<String, String>> = emptyList(),
+        primaryService: AiServiceProvider? = null,
+        onTextDelta: suspend (String) -> Unit = {}
+    ): RoutedReply {
+        val selection = selectModel(question, settings)
+        fun reply(text: String, model: RoutingModel, why: String, whyCode: String, error: String? = null) =
+            RoutedReply(text, model.provider, model.modelId, why, error, whyCode, selection.tier, selection.decisionMs)
+        val first = tryStreamChat(selection.selected, question, settings, history,
+            if (selection.selected == selection.primary) primaryService else null, onTextDelta)
+        if (first.error == null) return reply(first.text.orEmpty(), selection.selected, selection.reason, selection.code)
+        if (selection.selected != selection.primary && !first.emittedDelta) {
+            val fallback = tryStreamChat(selection.primary, question, settings, history, primaryService, onTextDelta)
+            if (fallback.error == null) {
+                return reply(fallback.text.orEmpty(), selection.primary,
+                    RoutingReason.encode(CODE_FALLBACK, model = "${selection.selected.provider.name} / ${selection.selected.modelId}"), CODE_FALLBACK)
+            }
+            return reply("", selection.primary, RoutingReason.encode(CODE_FAILED), CODE_FAILED, fallback.error)
+        }
+        val failedModel = if (selection.selected != selection.primary && !first.emittedDelta) selection.primary else selection.selected
+        return reply("", failedModel, RoutingReason.encode(CODE_FAILED), CODE_FAILED, first.error)
     }
 
     private data class ChatAttempt(val text: String? = null, val error: String? = null)
+    private data class StreamAttempt(val text: String? = null, val error: String? = null, val emittedDelta: Boolean = false)
+
+    private fun preparePrompt(
+        service: AiServiceProvider,
+        question: String,
+        history: List<Pair<String, String>>
+    ): String = when {
+        service is BaseAiService -> {
+            service.seedHistory(history)
+            question
+        }
+        history.isNotEmpty() -> {
+            service.clearHistory()
+            val context = history.takeLast(6).joinToString("\n") { "${it.first}: ${it.second}" }
+            "Previous conversation:\n$context\n\nCurrent question: $question"
+        }
+        else -> {
+            service.clearHistory()
+            question
+        }
+    }
 
     private suspend fun tryChat(
         model: RoutingModel,
@@ -118,17 +178,7 @@ class DecisionRouter(
                 settings.copy(aiProvider = model.provider)
                     .withModelForProvider(model.provider, model.modelId)
             )
-            val response = if (service is BaseAiService) {
-                service.seedHistory(history)
-                service.chat(question)
-            } else if (history.isNotEmpty()) {
-                service.clearHistory()
-                val context = history.takeLast(6).joinToString("\n") { "${it.first}: ${it.second}" }
-                service.chat("Previous conversation:\n$context\n\nCurrent question: $question")
-            } else {
-                service.clearHistory()
-                service.chat(question)
-            }
+            val response = service.chat(preparePrompt(service, question, history))
             val serviceError = (service as? ChatErrorSource)?.lastChatError
             if (serviceError != null || response.isBlank() || response.startsWith("Error:", ignoreCase = true)) {
                 ChatAttempt(error = serviceError ?: response.ifBlank { "empty_response" })
@@ -138,6 +188,70 @@ class DecisionRouter(
         } catch (e: Exception) {
             Log.w("DecisionRouter", "Chat failed for ${model.provider}: ${e.javaClass.simpleName}")
             ChatAttempt(error = ProviderApiException.sanitize(e.message).ifBlank { e.javaClass.simpleName })
+        }
+    }
+
+    private suspend fun tryStreamChat(
+        model: RoutingModel,
+        question: String,
+        settings: ApiSettings,
+        history: List<Pair<String, String>>,
+        existingService: AiServiceProvider?,
+        onTextDelta: suspend (String) -> Unit
+    ): StreamAttempt {
+        if (!usable(model, settings) && existingService == null) return StreamAttempt(error = "not_configured")
+        var emittedDelta = false
+        return try {
+            val service = existingService ?: serviceFactory(
+                settings.copy(aiProvider = model.provider)
+                    .withModelForProvider(model.provider, model.modelId)
+            )
+            val prompt = preparePrompt(service, question, history)
+            val accumulated = StringBuilder()
+            var completedText: String? = null
+            var streamError: String? = null
+            service.streamChat(prompt).collect { event ->
+                when (event) {
+                    is AiStreamEvent.TextDelta -> {
+                        val latentError = (service as? ChatErrorSource)?.lastChatError
+                        if (latentError != null) {
+                            streamError = ProviderApiException.sanitize(latentError).ifBlank { "stream_failed" }
+                        } else if (streamError == null && event.text.isNotEmpty()) {
+                            accumulated.append(event.text)
+                            emittedDelta = true
+                            onTextDelta(event.text)
+                        }
+                    }
+                    is AiStreamEvent.Completed -> {
+                        if (streamError == null) {
+                            completedText = event.fullText.ifEmpty { accumulated.toString() }
+                        }
+                    }
+                    is AiStreamEvent.Error -> {
+                        streamError = ProviderApiException.sanitize(event.message).ifBlank { event.kind.name }
+                    }
+                    else -> Unit
+                }
+            }
+            val serviceError = streamError ?: (service as? ChatErrorSource)?.lastChatError?.let {
+                ProviderApiException.sanitize(it).ifBlank { "stream_failed" }
+            }
+            val finalAnswer = completedText
+            when {
+                serviceError != null -> StreamAttempt(error = serviceError, emittedDelta = emittedDelta)
+                finalAnswer == null -> StreamAttempt(error = "incomplete_stream", emittedDelta = emittedDelta)
+                finalAnswer.isBlank() || finalAnswer.startsWith("Error:", ignoreCase = true) ->
+                    StreamAttempt(error = finalAnswer.ifBlank { "empty_response" }, emittedDelta = emittedDelta)
+                else -> StreamAttempt(text = finalAnswer, emittedDelta = emittedDelta)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("DecisionRouter", "Stream chat failed for ${model.provider}: ${e.javaClass.simpleName}")
+            StreamAttempt(
+                error = ProviderApiException.sanitize(e.message).ifBlank { e.javaClass.simpleName },
+                emittedDelta = emittedDelta
+            )
         }
     }
 

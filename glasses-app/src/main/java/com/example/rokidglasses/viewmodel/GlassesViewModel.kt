@@ -589,6 +589,16 @@ class GlassesViewModel(
             MessageType.AI_RESPONSE_TEXT -> {
                 handleAiResponseText(message)
             }
+
+            MessageType.AI_STREAM_DELTA -> {
+                // Live page-1 incremental rendering is added in #37; final cleaned text arrives on AI_STREAM_END.
+            }
+
+            MessageType.AI_STREAM_END -> {
+                com.example.rokidcommon.protocol.AiStreamPayload.fromJson(message.payload)?.let { stream ->
+                    handleAiResponseText(Message.aiResponseText(stream.text))
+                }
+            }
             
             MessageType.AI_RESPONSE_TTS -> {
                 // Play AI voice

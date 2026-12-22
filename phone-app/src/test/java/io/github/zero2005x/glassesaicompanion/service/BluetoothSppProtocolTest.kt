@@ -23,6 +23,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLog
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.OutputStream
@@ -143,11 +144,29 @@ class BluetoothSppProtocolTest {
         val received = collectMessages()
 
         feed("not json\n".toByteArray())
+        feed("{}\n".toByteArray())
         feed("{\"type\":999999}\n".toByteArray())
         feed("\n".toByteArray())
         feed(line(Message(type = MessageType.DISPLAY_TEXT, payload = "after")))
 
         assertThat(received.map { it.payload }).containsExactly("after")
+    }
+
+    @Test
+    fun `unknown message types from newer glasses are dropped with a log line`() = runTest {
+        val received = collectMessages()
+        ShadowLog.clear()
+
+        feed("""{"id":"g1","type":249,"timestamp":1,"payload":"future_payload"}""".toByteArray() + "\n".toByteArray())
+        feed("""{"id":"g2","type":-3,"timestamp":2}""".toByteArray() + "\n".toByteArray())
+        feed(line(Message(type = MessageType.DISPLAY_TEXT, payload = "after unknown")))
+
+        assertThat(received.map { it.type }).containsExactly(MessageType.DISPLAY_TEXT)
+        assertThat(received.single().payload).isEqualTo("after unknown")
+        val logs = ShadowLog.getLogsForTag("BluetoothSppManager").map { it.msg }
+        assertThat(logs.any { it.contains("Ignoring unknown message type") && it.contains("0xF9 (249)") }).isTrue()
+        assertThat(logs.any { it.contains("Ignoring unknown message type") && it.contains("-3") }).isTrue()
+        assertThat(logs.none { it.contains("future_payload") }).isTrue()
     }
 
     @Test

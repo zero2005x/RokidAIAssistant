@@ -5,10 +5,28 @@ import org.json.JSONObject
 
 /** Application viewport metrics, not the optical field of view of the glasses. */
 data class GlassesDisplayMetrics(val widthPx: Int, val heightPx: Int, val density: Float, val fontScale: Float) {
-    fun toJson(): String = JSONObject().put("widthPx", widthPx).put("heightPx", heightPx)
-        .put("density", density).put("fontScale", fontScale).put("cameraTransport", "spp").toString()
+    fun toJson(textStreaming: Boolean = true): String = JSONObject()
+        .put("widthPx", widthPx)
+        .put("heightPx", heightPx)
+        .put("density", density)
+        .put("fontScale", fontScale)
+        .put(KEY_CAMERA_TRANSPORT, CAPABILITY_CAMERA_SPP)
+        .put(KEY_TEXT_STREAMING, textStreaming)
+        .toString()
 
     companion object {
+        const val KEY_CAMERA_TRANSPORT = "cameraTransport"
+        const val CAPABILITY_CAMERA_SPP = "spp"
+        const val KEY_TEXT_STREAMING = "textStreaming"
+
+        fun supportsSppCamera(raw: String?): Boolean = runCatching {
+            JSONObject(raw ?: return false).optString(KEY_CAMERA_TRANSPORT) == CAPABILITY_CAMERA_SPP
+        }.getOrDefault(false)
+
+        fun supportsTextStreaming(raw: String?): Boolean = runCatching {
+            JSONObject(raw ?: return false).optBoolean(KEY_TEXT_STREAMING, false)
+        }.getOrDefault(false)
+
         fun fromJson(raw: String?): GlassesDisplayMetrics? = runCatching {
             val obj = JSONObject(raw ?: return null)
             val width = obj.getDouble("widthPx")
