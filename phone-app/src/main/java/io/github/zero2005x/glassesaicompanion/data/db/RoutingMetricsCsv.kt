@@ -8,7 +8,8 @@ object RoutingMetricsCsv {
     val COLUMNS = listOf(
         "time", "source", "routing_enabled", "decision_backend", "decision_latency_ms", "tier",
         "reason_code", "provider", "model_id", "total_ms", "answer_chars", "glasses_page_count",
-        "asked_again_within_30s", "time_to_first_text_ms"
+        "asked_again_within_30s", "time_to_first_text_ms", "speech_recognition_ms",
+        "model_first_text_ms", "bluetooth_ms"
     )
 
     fun build(rows: List<RoutingMetricEntity>): String = buildString {
@@ -19,7 +20,8 @@ object RoutingMetricsCsv {
     fun line(m: RoutingMetricEntity): String = listOf(
         Instant.ofEpochMilli(m.receivedAt).toString(), m.source, m.routingEnabled,
         m.decisionBackend, m.decisionLatencyMs, m.tier, m.reasonCode, m.provider, m.modelId,
-        m.totalMs, m.answerChars, m.glassesPageCount, m.askedAgainWithin30s, m.timeToFirstTextMs
+        m.totalMs, m.answerChars, m.glassesPageCount, m.askedAgainWithin30s, m.timeToFirstTextMs,
+        m.speechRecognitionMs, m.modelFirstTextMs, m.bluetoothMs
     ).joinToString(",") { escape(it?.toString().orEmpty()) }
 
     /** RFC 4180 quoting, plus a leading quote on cells a spreadsheet would read as a formula. */

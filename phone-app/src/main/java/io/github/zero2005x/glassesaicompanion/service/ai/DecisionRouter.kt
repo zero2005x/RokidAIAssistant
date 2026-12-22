@@ -33,7 +33,9 @@ data class RoutedReply(
     /** The difficulty tier the decision backend chose, or null when there was no usable decision. */
     val tier: String? = null,
     /** Time spent asking the decision backend; null when routing is off. */
-    val decisionMs: Long? = null
+    val decisionMs: Long? = null,
+    /** From the model being chosen until its first text arrived; null when the answer was not streamed. */
+    val firstTextMs: Long? = null
 )
 
 /** A Jev-compatible decision layer. Only text is sent to the decision endpoint. */
@@ -125,13 +127,20 @@ class DecisionRouter(
         onTextDelta: suspend (String) -> Unit = {}
     ): RoutedReply {
         val selection = selectModel(question, settings)
+        val generationStarted = System.nanoTime()
+        var firstTextMs: Long? = null
+        val onFirstText = {
+            if (firstTextMs == null) firstTextMs = (System.nanoTime() - generationStarted) / NANOS_PER_MILLI
+        }
         fun reply(text: String, model: RoutingModel, why: String, whyCode: String, error: String? = null) =
-            RoutedReply(text, model.provider, model.modelId, why, error, whyCode, selection.tier, selection.decisionMs)
+            RoutedReply(text, model.provider, model.modelId, why, error, whyCode, selection.tier, selection.decisionMs,
+                firstTextMs)
         val first = tryStreamChat(selection.selected, question, settings, history,
-            if (selection.selected == selection.primary) primaryService else null, onTextDelta)
+            if (selection.selected == selection.primary) primaryService else null, onFirstText, onTextDelta)
         if (first.error == null) return reply(first.text.orEmpty(), selection.selected, selection.reason, selection.code)
         if (selection.selected != selection.primary && !first.emittedDelta) {
-            val fallback = tryStreamChat(selection.primary, question, settings, history, primaryService, onTextDelta)
+            firstTextMs = null // whatever that model said was held back
+            val fallback = tryStreamChat(selection.primary, question, settings, history, primaryService, onFirstText, onTextDelta)
             if (fallback.error == null) {
                 return reply(fallback.text.orEmpty(), selection.primary,
                     RoutingReason.encode(CODE_FALLBACK, model = "${selection.selected.provider.name} / ${selection.selected.modelId}"), CODE_FALLBACK)
@@ -197,6 +206,7 @@ class DecisionRouter(
         settings: ApiSettings,
         history: List<Pair<String, String>>,
         existingService: AiServiceProvider?,
+        onFirstText: () -> Unit,
         onTextDelta: suspend (String) -> Unit
     ): StreamAttempt {
         if (!usable(model, settings) && existingService == null) return StreamAttempt(error = "not_configured")
@@ -218,6 +228,7 @@ class DecisionRouter(
                         if (latentError != null) {
                             streamError = ProviderApiException.sanitize(latentError).ifBlank { "stream_failed" }
                         } else if (streamError == null && event.text.isNotEmpty()) {
+                            onFirstText()
                             accumulated.append(event.text)
                             // Hold back an opening that is, or may still turn into, a provider's
                             // "Error: ..." text: once shown or spoken it cannot be taken back.

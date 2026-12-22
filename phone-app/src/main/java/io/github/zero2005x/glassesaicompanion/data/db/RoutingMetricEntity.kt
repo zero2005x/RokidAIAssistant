@@ -65,9 +65,27 @@ data class RoutingMetricEntity(
     @ColumnInfo(name = "asked_again_within_30s", defaultValue = "0")
     val askedAgainWithin30s: Boolean = false,
 
-    /** Filled in by the streaming work; always null until then. */
+    /**
+     * End of the recording to the first text drawn on the glasses, measured by the glasses.
+     * Null unless the answer was streamed to them.
+     */
     @ColumnInfo(name = "time_to_first_text_ms")
-    val timeToFirstTextMs: Long? = null
+    val timeToFirstTextMs: Long? = null,
+
+    /** Speech recognition on the phone; null when the question was typed. */
+    @ColumnInfo(name = "speech_recognition_ms")
+    val speechRecognitionMs: Long? = null,
+
+    /** Model chosen to its first text, including a routed model that failed first. Null when not streamed. */
+    @ColumnInfo(name = "model_first_text_ms")
+    val modelFirstTextMs: Long? = null,
+
+    /**
+     * The part of [timeToFirstTextMs] spent outside the phone: sending the recording, sending the
+     * first text back, and drawing it.
+     */
+    @ColumnInfo(name = "bluetooth_ms")
+    val bluetoothMs: Long? = null
 )
 
 object RoutingMetricSource {
@@ -87,6 +105,10 @@ interface RoutingMetricDao {
             "WHERE received_at < :newReceivedAt AND received_at + total_ms >= :newReceivedAt - :windowMs"
     )
     suspend fun markAskedAgain(newReceivedAt: Long, windowMs: Long): Int
+
+    /** The glasses report this on their own, before or after the answer is complete. */
+    @Query("UPDATE routing_metrics SET time_to_first_text_ms = :timeToFirstTextMs, bluetooth_ms = :bluetoothMs WHERE id = :id")
+    suspend fun setFirstText(id: Long, timeToFirstTextMs: Long, bluetoothMs: Long?): Int
 
     @Query("DELETE FROM routing_metrics WHERE received_at < :cutoff")
     suspend fun deleteOlderThan(cutoff: Long): Int

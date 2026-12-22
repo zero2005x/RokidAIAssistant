@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package io.github.zero2005x.glassesaicompanion.service
 
+import androidx.room.Room
 import com.example.rokidcommon.protocol.AiStreamPayload
 import com.example.rokidcommon.protocol.GlassesDisplayMetrics
 import com.example.rokidcommon.protocol.Message
@@ -13,9 +14,12 @@ import io.github.zero2005x.glassesaicompanion.data.ApiSettings
 import io.github.zero2005x.glassesaicompanion.data.AvailableModels
 import io.github.zero2005x.glassesaicompanion.data.RoutingReason
 import io.github.zero2005x.glassesaicompanion.data.SettingsRepository
+import io.github.zero2005x.glassesaicompanion.data.db.AppDatabase
 import io.github.zero2005x.glassesaicompanion.data.db.ConversationRepository
 import io.github.zero2005x.glassesaicompanion.data.db.MessageRole
 import io.github.zero2005x.glassesaicompanion.data.db.RecordingRepository
+import io.github.zero2005x.glassesaicompanion.data.db.RoutingMetricEntity
+import io.github.zero2005x.glassesaicompanion.data.db.RoutingMetricsRecorder
 import io.github.zero2005x.glassesaicompanion.service.ai.AiServiceProvider
 import io.github.zero2005x.glassesaicompanion.service.ai.AiStreamEvent
 import io.github.zero2005x.glassesaicompanion.service.ai.ChatErrorSource
@@ -34,6 +38,7 @@ import io.mockk.verify
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
@@ -45,9 +50,11 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.shadows.ShadowSystemClock
 import java.io.File
 import java.io.IOException
 import java.lang.reflect.InvocationTargetException
+import java.time.Duration
 import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 import io.github.zero2005x.glassesaicompanion.data.db.Message as StoredMessage
 
@@ -454,7 +461,7 @@ class PhoneAIServiceRoutingTest {
         assertThat(toGlasses.last().payload).isEqualTo(RoutingReason.failure(service, "empty_response"))
     }
 
-        private fun askWith(service: AiServiceProvider, tts: TextToSpeechService = recordingTts()): TextToSpeechService {
+    private fun askWith(service: AiServiceProvider, tts: TextToSpeechService = recordingTts()): TextToSpeechService {
         val speech = mockk<AiServiceProvider>(relaxed = true)
         coEvery { speech.transcribe(any(), any()) } returns SpeechResult.Success("a question")
         set("aiService", service)
@@ -567,6 +574,86 @@ class PhoneAIServiceRoutingTest {
         assertThat(spoken).isEmpty()
         assertThat(toGlasses.last().type).isEqualTo(MessageType.AI_ERROR)
         assertThat(toGlasses.last().payload).contains("db closed")
+    }
+
+    // ==================== Time to first text ====================
+
+    private fun pass(ms: Long) = ShadowSystemClock.advanceBy(Duration.ofMillis(ms))
+
+    /** Answers a question that took 400 ms to recognise, then returns its metrics row once [done]. */
+    private suspend fun metricFor(service: AiServiceProvider, done: (RoutingMetricEntity) -> Boolean): RoutingMetricEntity {
+        val database = Room.inMemoryDatabaseBuilder(this.service, AppDatabase::class.java)
+            .allowMainThreadQueries().build()
+        try {
+            set("routingMetrics", RoutingMetricsRecorder(database.routingMetricDao()))
+            askWith(service)
+            val speech = mockk<AiServiceProvider>(relaxed = true)
+            coEvery { speech.transcribe(any(), any()) } answers { pass(400); SpeechResult.Success("a question") }
+            set("speechService", speech)
+
+            call<Unit>("processVoiceData", ByteArray(2_000))
+
+            // The report is written to the row by a coroutine of the service.
+            val deadline = System.currentTimeMillis() + 5_000
+            while (true) {
+                val row = database.routingMetricDao().getAll().single()
+                if (done(row)) return row
+                check(System.currentTimeMillis() < deadline) { "last row was $row" }
+                delay(10)
+            }
+        } finally {
+            database.close()
+        }
+    }
+
+    private suspend fun glassesShow(seq: Int, sinceRecordingMs: Long) {
+        val streamId = AiStreamPayload.fromJson(toGlasses.last { it.type == MessageType.AI_STREAM_DELTA }.payload)!!.streamId
+        call<Unit>("handleGlassesMessage", Message.aiStreamShown(streamId, seq, sinceRecordingMs))
+    }
+
+    @Test
+    fun `the time to first text on the glasses is split into its parts`() = runBlocking<Unit> {
+        set("companionStreaming", true)
+        val row = metricFor(Scripted {
+            pass(900)
+            emit(AiStreamEvent.TextDelta("Hello "))
+            glassesShow(seq = 0, sinceRecordingMs = 2_000)
+            pass(5_000)
+            emit(AiStreamEvent.TextDelta("there."))
+            emit(AiStreamEvent.Completed("Hello there."))
+        }) { it.timeToFirstTextMs != null }
+
+        assertThat(row.timeToFirstTextMs).isEqualTo(2_000)
+        assertThat(row.speechRecognitionMs).isEqualTo(400)
+        assertThat(row.modelFirstTextMs).isNotNull()
+        // The phone had the question for 400 + 900 ms before it sent the text.
+        assertThat(row.bluetoothMs).isEqualTo(700)
+    }
+
+    @Test
+    fun `without a usable report the time to first text stays empty`() = runBlocking<Unit> {
+        set("companionStreaming", true)
+        val row = metricFor(Scripted {
+            emit(AiStreamEvent.TextDelta("Hello."))
+            call<Unit>("handleGlassesMessage", Message(type = MessageType.AI_STREAM_SHOWN, payload = "{}"))
+            call<Unit>("handleGlassesMessage", Message.aiStreamShown("another answer", 0, 2_000))
+            emit(AiStreamEvent.Completed("Hello."))
+        }) { true }
+
+        assertThat(row.timeToFirstTextMs).isNull()
+        assertThat(row.bluetoothMs).isNull()
+        assertThat(row.speechRecognitionMs).isEqualTo(400)
+    }
+
+    @Test
+    fun `glasses that do not stream leave only the phone's own parts`() = runBlocking<Unit> {
+        val row = metricFor(Streaming(listOf(
+            AiStreamEvent.TextDelta("Hello."), AiStreamEvent.Completed("Hello.")
+        ))) { true }
+
+        assertThat(get<AnswerTiming?>("answerTiming")).isNull()
+        assertThat(row.timeToFirstTextMs).isNull()
+        assertThat(row.modelFirstTextMs).isNotNull()
     }
 
     // ==================== Phone recordings ====================

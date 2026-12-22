@@ -17,7 +17,7 @@ import kotlinx.coroutines.flow.Flow
         RecordingEntity::class,
         RoutingMetricEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = true
 )
 @TypeConverters(Converters::class, RecordingConverters::class)
@@ -41,7 +41,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     DATABASE_NAME
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                     .build()
                     .also { instance = it }
             }
@@ -88,6 +88,15 @@ abstract class AppDatabase : RoomDatabase() {
                     """CREATE TABLE IF NOT EXISTS `routing_metrics` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `received_at` INTEGER NOT NULL, `source` TEXT NOT NULL, `routing_enabled` INTEGER NOT NULL, `decision_backend` TEXT, `decision_latency_ms` INTEGER, `tier` TEXT, `reason_code` TEXT NOT NULL, `provider` TEXT NOT NULL, `model_id` TEXT NOT NULL, `total_ms` INTEGER NOT NULL, `answer_chars` INTEGER NOT NULL, `glasses_page_count` INTEGER, `asked_again_within_30s` INTEGER NOT NULL DEFAULT 0, `time_to_first_text_ms` INTEGER)"""
                 )
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_routing_metrics_received_at` ON `routing_metrics` (`received_at`)")
+            }
+        }
+
+        /** Splits the time to first text into its parts; rows from before stay null there. */
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `routing_metrics` ADD COLUMN `speech_recognition_ms` INTEGER")
+                db.execSQL("ALTER TABLE `routing_metrics` ADD COLUMN `model_first_text_ms` INTEGER")
+                db.execSQL("ALTER TABLE `routing_metrics` ADD COLUMN `bluetooth_ms` INTEGER")
             }
         }
     }

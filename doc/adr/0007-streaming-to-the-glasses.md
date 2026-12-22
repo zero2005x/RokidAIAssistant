@@ -38,6 +38,18 @@ We will stream answer text deltas from the phone to the glasses and speak comple
 4. **Latency target and on-device measurement:**
    - Target **time to first text on the glasses is ≈ 2.5 s** from the end of speech recording.
    - The glasses report when the first text delta is rendered so the phone can populate `timeToFirstTextMs` in `RoutingMetricEntity` (`routing_metrics`), separating decision latency, model time-to-first-token, and Bluetooth transfer time.
+   - The report is `AI_STREAM_SHOWN` (`0x26`), sent once per streamed answer. It needs no capability of its own: glasses only send it for a stream, and only a phone that knows it sends streams.
+   - The glasses measure the whole wait (end of recording to first drawn text) and the phone measures its own part of it (recording received to chunk sent), so the two clocks are never compared.
+
+     | Column | Covers | Measured by |
+     | --- | --- | --- |
+     | `time_to_first_text_ms` | End of recording to first text drawn | Glasses |
+     | `speech_recognition_ms` | Speech recognition | Phone |
+     | `decision_latency_ms` | Choosing the model; empty when routing is off | Phone |
+     | `model_first_text_ms` | Model chosen to its first text, including a routed model that failed first | Phone |
+     | `bluetooth_ms` | Sending the recording, sending the first text back, and drawing it | Whole wait minus the phone's part |
+
+     The parts add up to slightly less than the whole; the rest is phone work in between, such as saving the question. All of it stays in the local metrics table and its CSV export.
 
 ## Consequences
 

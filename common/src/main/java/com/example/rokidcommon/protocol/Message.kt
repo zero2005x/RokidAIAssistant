@@ -120,6 +120,11 @@ data class Message(
             type = MessageType.AI_STREAM_END,
             payload = AiStreamPayload(streamId = streamId, seq = seq, text = fullText).toJson()
         )
+
+        fun aiStreamShown(streamId: String, seq: Int, sinceRecordingMs: Long) = Message(
+            type = MessageType.AI_STREAM_SHOWN,
+            payload = AiStreamShownPayload(streamId, seq, sinceRecordingMs).toJson()
+        )
         
         fun aiResponseTts(audioData: ByteArray) = Message(
             type = MessageType.AI_RESPONSE_TTS,

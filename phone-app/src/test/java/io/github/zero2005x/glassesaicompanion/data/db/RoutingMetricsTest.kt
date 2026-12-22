@@ -45,8 +45,9 @@ class RoutingMetricsTest {
         code: String = "selected_llm",
         tier: String? = "fast",
         decisionMs: Long? = 420,
-        error: String? = null
-    ) = RoutedReply("answer", AiProvider.GEMINI, "gemini-x", "{}", error, code, tier, decisionMs)
+        error: String? = null,
+        firstTextMs: Long? = null
+    ) = RoutedReply("answer", AiProvider.GEMINI, "gemini-x", "{}", error, code, tier, decisionMs, firstTextMs)
 
     // --- row mapping ---
 
@@ -139,6 +140,29 @@ class RoutingMetricsTest {
         assertThat(dao.getAll().map { it.askedAgainWithin30s }).containsExactly(false, false)
     }
 
+    // --- time to first text ---
+
+    @Test
+    fun theFirstTextReportCompletesItsOwnRowOnly() = runBlocking<Unit> {
+        recorder.record(RoutingMetricSource.PHONE_CHAT, routed, reply(), now - 9_000, 10, false)
+        val id = recorder.record(RoutingMetricSource.GLASSES_VOICE, routed, reply(firstTextMs = 700), now - 4_000, 40,
+            true, speechRecognitionMs = 600)
+        recorder.recordFirstText(id, timeToFirstTextMs = 2_400, bluetoothMs = 650)
+
+        val (typed, spoken) = dao.getAll()
+        assertThat(spoken.id).isEqualTo(id)
+        assertThat(spoken.timeToFirstTextMs).isEqualTo(2_400)
+        assertThat(spoken.speechRecognitionMs).isEqualTo(600)
+        assertThat(spoken.decisionLatencyMs).isEqualTo(420)
+        assertThat(spoken.modelFirstTextMs).isEqualTo(700)
+        assertThat(spoken.bluetoothMs).isEqualTo(650)
+        assertThat(typed.timeToFirstTextMs).isNull()
+        assertThat(typed.speechRecognitionMs).isNull()
+        assertThat(typed.modelFirstTextMs).isNull()
+        assertThat(typed.bluetoothMs).isNull()
+        assertThat(RoutingMetricsCsv.line(spoken)).endsWith(",40,1,false,2400,600,700,650")
+    }
+
     // --- retention ---
 
     @Test
@@ -175,7 +199,7 @@ class RoutingMetricsTest {
             .isEqualTo(
                 "time,source,routing_enabled,decision_backend,decision_latency_ms,tier,reason_code," +
                     "provider,model_id,total_ms,answer_chars,glasses_page_count,asked_again_within_30s," +
-                    "time_to_first_text_ms"
+                    "time_to_first_text_ms,speech_recognition_ms,model_first_text_ms,bluetooth_ms"
             )
     }
 
@@ -193,7 +217,7 @@ class RoutingMetricsTest {
         assertThat(cells.take(10)).containsExactly(
             "1970-01-01T00:00:00Z", "recording", "false", "", "", "", "disabled", "GEMINI", "gemini-x", "1500"
         ).inOrder()
-        assertThat(cells.drop(10)).containsExactly("90", "", "false", "").inOrder()
+        assertThat(cells.drop(10)).containsExactly("90", "", "false", "", "", "", "").inOrder()
     }
 
     @Test
@@ -209,9 +233,9 @@ class RoutingMetricsTest {
     // --- schema ---
 
     @Test
-    fun migration3To4CreatesTheTableRoomExpects() {
-        // Opens the freshly built (version 4) in-memory schema through the DAO, and checks the
-        // migration SQL produces the same columns.
+    fun migrationsFrom3CreateTheTableRoomExpectsAndKeepItsRows() {
+        // Opens the freshly built in-memory schema through the DAO, and checks the migration SQL
+        // produces the same columns.
         val helper = androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory().create(
             androidx.sqlite.db.SupportSQLiteOpenHelper.Configuration.builder(
                 ApplicationProvider.getApplicationContext<Context>()
@@ -222,6 +246,11 @@ class RoutingMetricsTest {
         )
         val db = helper.writableDatabase
         AppDatabase.MIGRATION_3_4.migrate(db)
+        db.execSQL(
+            "INSERT INTO routing_metrics (received_at, source, routing_enabled, reason_code, provider, model_id, " +
+                "total_ms, answer_chars) VALUES (1, 'glasses_voice', 0, 'disabled', 'GEMINI', 'm', 1234, 5)"
+        )
+        AppDatabase.MIGRATION_4_5.migrate(db)
 
         fun columns(db: androidx.sqlite.db.SupportSQLiteDatabase) =
             db.query("PRAGMA table_info(routing_metrics)").use { c ->
@@ -229,6 +258,11 @@ class RoutingMetricsTest {
             }
         val expected = database.openHelper.writableDatabase.let(::columns)
         assertThat(columns(db)).containsExactlyElementsIn(expected).inOrder()
+        db.query("SELECT total_ms, bluetooth_ms FROM routing_metrics").use { c ->
+            assertThat(c.moveToFirst()).isTrue()
+            assertThat(c.getLong(0)).isEqualTo(1234)
+            assertThat(c.isNull(1)).isTrue()
+        }
         helper.close()
     }
 }

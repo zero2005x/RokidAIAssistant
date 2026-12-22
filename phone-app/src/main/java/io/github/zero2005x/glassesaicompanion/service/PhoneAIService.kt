@@ -6,9 +6,11 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.os.IBinder
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.example.rokidcommon.Constants
+import com.example.rokidcommon.protocol.AiStreamShownPayload
 import com.example.rokidcommon.protocol.MarkdownCleaner
 import com.example.rokidcommon.protocol.Message
 import com.example.rokidcommon.protocol.MessageType
@@ -103,6 +105,9 @@ class PhoneAIService : Service() {
     // Number of the newest voice question; an older one that is still being answered no longer
     // speaks or streams to the glasses, but its answer is still saved and shown on the phone.
     private val latestVoiceQuestion = AtomicLong()
+    // The answer being streamed to the glasses, until they report that its first text is visible
+    @Volatile
+    private var answerTiming: AnswerTiming? = null
 
     // Gemini Live session (real-time bidirectional voice)
     private var liveSession: GeminiLiveSession? = null
@@ -579,6 +584,8 @@ class PhoneAIService : Service() {
                 ))
             }
             MessageType.VOICE_CANCEL -> silenceCurrentAnswer()
+            MessageType.AI_STREAM_SHOWN ->
+                AiStreamShownPayload.fromJson(message.payload)?.let { answerTiming?.onShown(it) }
             MessageType.HEARTBEAT -> {
                 bluetoothManager?.sendMessage(Message(type = MessageType.HEARTBEAT_ACK))
             }
@@ -736,6 +743,8 @@ class PhoneAIService : Service() {
      */
     private suspend fun processVoiceData(audioData: ByteArray) {
         val receivedAt = System.currentTimeMillis()
+        val streamId = java.util.UUID.randomUUID().toString()
+        val timing = AnswerTiming(streamId)
         val question = latestVoiceQuestion.incrementAndGet()
         val isLatest = { latestVoiceQuestion.get() == question }
         val speaker = StreamingSpeaker { if (isLatest()) ttsService?.openQueue() else null }
@@ -760,6 +769,7 @@ class PhoneAIService : Service() {
             // 2. Speech recognition - prefer dedicated STT service if available
             Log.d(TAG, "Starting speech recognition...")
             val settings = SettingsRepository.getInstance(this).getSettings()
+            val recognitionStarted = SystemClock.elapsedRealtime()
             val transcriptResult = if (sttService != null) {
                 Log.d(TAG, "Using dedicated STT service: ${sttService?.provider?.name}")
                 sttService?.transcribe(audioData, settings.speechLanguage)
@@ -767,6 +777,7 @@ class PhoneAIService : Service() {
                 Log.d(TAG, "Using AI-based speech service, language: ${settings.speechLanguage}")
                 speechService?.transcribe(audioData, settings.speechLanguage)
             }
+            val recognitionMs = SystemClock.elapsedRealtime() - recognitionStarted
             
             val transcript = when (transcriptResult) {
                 is SpeechResult.Success -> {
@@ -812,15 +823,27 @@ class PhoneAIService : Service() {
             
             // 5. AI conversation (decision routing runs before generation, then streamChat)
             val streamToGlasses = companionStreaming
-            val streamId = java.util.UUID.randomUUID().toString()
             var deltaSeq = 0
+            if (streamToGlasses && isLatest()) answerTiming = timing
             Log.d(TAG, "Getting AI response (streamToGlasses=$streamToGlasses)...")
             // Streaming glasses may already be recording, or showing the answer to, a newer question.
             suspend fun sendAnswer(message: Message) {
                 if (!streamToGlasses || isLatest()) bluetoothManager?.sendMessage(message)
             }
+            suspend fun sendChunk(seq: Int, message: Message) {
+                if (isLatest()) timing.onSent(seq)
+                sendAnswer(message)
+            }
+            suspend fun recordMetric(reply: RoutedReply, answerChars: Int) {
+                val row = recordRoutingMetric(RoutingMetricSource.GLASSES_VOICE, settings, reply, receivedAt,
+                    answerChars, true, recognitionMs) ?: return
+                serviceScope.launch { recordFirstText(row, timing) }
+            }
             val routedReply = streamReplyToTranscript(transcript, settings) { delta ->
-                if (streamToGlasses) sendAnswer(Message.aiStreamDelta(streamId, deltaSeq++, delta))
+                if (streamToGlasses) {
+                    val seq = deltaSeq++
+                    sendChunk(seq, Message.aiStreamDelta(streamId, seq, delta))
+                }
                 speaker.onDelta(delta)
             }
             if (routedReply.error != null) {
@@ -828,7 +851,7 @@ class PhoneAIService : Service() {
                 val errorText = io.github.zero2005x.glassesaicompanion.data.RoutingReason.failure(this, routedReply.error)
                 sendAnswer(Message.aiError(errorText))
                 ServiceBridge.emitConversation(Message(type = MessageType.AI_ERROR, payload = errorText))
-                recordRoutingMetric(RoutingMetricSource.GLASSES_VOICE, settings, routedReply, receivedAt, 0, true)
+                recordMetric(routedReply, 0)
                 return
             }
             val rawAiResponse = routedReply.text
@@ -840,24 +863,15 @@ class PhoneAIService : Service() {
                 val errorText = io.github.zero2005x.glassesaicompanion.data.RoutingReason.failure(this, "empty_response")
                 sendAnswer(Message.aiError(errorText))
                 ServiceBridge.emitConversation(Message(type = MessageType.AI_ERROR, payload = errorText))
-                recordRoutingMetric(
-                    RoutingMetricSource.GLASSES_VOICE,
-                    settings,
-                    routedReply.copy(text = "", error = "empty_response", code = DecisionRouter.CODE_FAILED),
-                    receivedAt,
-                    0,
-                    true
-                )
+                recordMetric(routedReply.copy(text = "", error = "empty_response", code = DecisionRouter.CODE_FAILED), 0)
                 return
             }
             
             Log.d(TAG, "AI response completed (${aiResponse.length} characters, streamed=$streamToGlasses, deltas=$deltaSeq)")
             
             // 6. Send AI response to glasses (end-of-stream marker when negotiated, whole answer otherwise) and phone UI
-            sendAnswer(
-                if (streamToGlasses) Message.aiStreamEnd(streamId, deltaSeq, aiResponse)
-                else Message.aiResponseText(aiResponse)
-            )
+            if (streamToGlasses) sendChunk(deltaSeq, Message.aiStreamEnd(streamId, deltaSeq, aiResponse))
+            else sendAnswer(Message.aiResponseText(aiResponse))
 
             // 6.0 Speak the rest; earlier sentences were queued as they arrived
             speaker.finish(rawAiResponse)
@@ -866,7 +880,7 @@ class PhoneAIService : Service() {
                 type = MessageType.AI_RESPONSE_TEXT,
                 payload = aiResponse
             ))
-            recordRoutingMetric(RoutingMetricSource.GLASSES_VOICE, settings, routedReply, receivedAt, aiResponse.length, true)
+            recordMetric(routedReply, aiResponse.length)
 
             // 6.1 Save AI response to database for history
             saveAssistantMessage(aiResponse, routedReply.modelId, if (settings.decisionRoutingEnabled) routedReply.reason else null)
@@ -1366,21 +1380,37 @@ class PhoneAIService : Service() {
         return decisionRouter.streamReply(transcript, settings, voiceConversationHistory(transcript), aiService, onTextDelta)
     }
 
-    /** Writes the routing-metrics row for one question; a failure here never affects the answer. */
+    /**
+     * Writes the routing-metrics row for one question and returns its id; a failure here never
+     * affects the answer.
+     */
     private suspend fun recordRoutingMetric(
         source: String,
         settings: ApiSettings,
         reply: RoutedReply,
         receivedAt: Long,
         answerChars: Int,
-        sentToGlasses: Boolean
-    ) {
+        sentToGlasses: Boolean,
+        speechRecognitionMs: Long? = null
+    ): Long? = try {
+        routingMetrics?.record(source, settings, reply, receivedAt, answerChars, sentToGlasses,
+            speechRecognitionMs = speechRecognitionMs)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.w(TAG, "Failed to record routing metric", e)
+        null
+    }
+
+    /** Adds when the first text was visible on the glasses, if they report it, to an existing row. */
+    private suspend fun recordFirstText(row: Long, timing: AnswerTiming) {
         try {
-            routingMetrics?.record(source, settings, reply, receivedAt, answerChars, sentToGlasses)
+            val first = timing.awaitFirstText() ?: return
+            routingMetrics?.recordFirstText(row, first.sinceRecordingMs, first.bluetoothMs)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to record routing metric", e)
+            Log.w(TAG, "Failed to record the time to first text", e)
         }
     }
 

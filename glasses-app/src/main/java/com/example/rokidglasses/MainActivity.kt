@@ -303,6 +303,14 @@ fun GlassesMainScreen(
     // Track swipe gesture for pagination
     var swipeOffset by remember { mutableFloatStateOf(0f) }
     val swipeThreshold = 50f
+
+    uiState.undrawnStreamId?.let { streamId ->
+        LaunchedEffect(streamId) {
+            // The next frame starts once the one that contains the text has been drawn.
+            withFrameNanos { }
+            viewModel.onAnswerDrawn(streamId)
+        }
+    }
     
     BoxWithConstraints(
         modifier = Modifier
