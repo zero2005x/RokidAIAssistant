@@ -26,10 +26,15 @@ We will stream answer text deltas from the phone to the glasses and speak comple
    - As deltas arrive, `GlassesViewModel` appends them and re-paginates using `MeasuredTextPaginator` ([ADR 0005](0005-layout-and-pagination-measured-on-glasses.md)).
    - **Page 1 stays on screen** while text arrives—there is no automatic page advance. When the streamed text overflows page 1, the glasses display a `"more ▸"` indicator and allow the user to swipe to subsequent pages at their own pace.
    - To avoid visual flicker, page 1 only re-renders when its own measured slice changes.
+   - Pages that are already full are settled: only the text after them is measured again. The end marker keeps the page the wearer is reading, and a streamed answer is anchored to the top of the text area so that new lines do not move the ones above.
+   - Deltas carry raw markdown. The glasses clean the accumulated text with the same `MarkdownCleaner` (`:common`) the phone uses for the final answer, and hide markup that is still open.
+   - Starting a recording or dismissing the answer drops the rest of that stream. On an error or a lost connection the partial answer is removed.
 3. **Sentence-by-sentence TTS:**
    - The phone splits incoming stream text on sentence boundaries (including CJK punctuation such as `。！？`), applies `cleanMarkdown` per completed sentence, and queues each finished sentence to `TextToSpeechService`.
    - Starting a new question or cancelling stops the active TTS queue immediately.
+   - A newer question also stops the older answer from streaming to the glasses. That answer is still completed, saved and shown on the phone.
    - If a stream terminates with an error (`AiStreamEvent.Error`), no partial answer is committed to history, TTS stops, and the phone sends `AI_ERROR` (`0x2F`) ([ADR 0006](0006-errors-never-shown-or-spoken-as-answers.md)).
+   - A sentence that was already spoken before the error cannot be taken back; everything after it is dropped. To limit this, `DecisionRouter` holds back an opening that may be a provider's `"Error: ..."` text instead of forwarding it as a delta.
 4. **Latency target and on-device measurement:**
    - Target **time to first text on the glasses is ≈ 2.5 s** from the end of speech recording.
    - The glasses report when the first text delta is rendered so the phone can populate `timeToFirstTextMs` in `RoutingMetricEntity` (`routing_metrics`), separating decision latency, model time-to-first-token, and Bluetooth transfer time.

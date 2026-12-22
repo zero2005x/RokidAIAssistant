@@ -103,4 +103,31 @@ class TextToSpeechPlaybackTest {
     fun `playback error still releases player when file deletion fails`() = runTest {
         checkCleanup(playbackFailed = true, deletionFails = true)
     }
+
+    @Test
+    fun `stopping speech releases the clip that is playing once and deletes its audio`() = runTest {
+        every { anyConstructed<MediaPlayer>().release() } just Runs
+        service.playAudioData(byteArrayOf(1))
+        val file = File(path.captured)
+        assertThat(file.exists()).isTrue()
+
+        service.stopSpeaking()
+        // A completion that was already on its way changes nothing.
+        completion.captured.onCompletion(mockk(relaxed = true))
+
+        assertThat(file.exists()).isFalse()
+        verify(exactly = 1) { anyConstructed<MediaPlayer>().release() }
+    }
+
+    @Test
+    fun `a clip that cannot be prepared is released and deleted`() = runTest {
+        every { anyConstructed<MediaPlayer>().release() } just Runs
+        every { anyConstructed<MediaPlayer>().prepare() } throws java.io.IOException("bad audio")
+
+        service.playAudioData(byteArrayOf(1))
+
+        assertThat(File(path.captured).exists()).isFalse()
+        verify(exactly = 1) { anyConstructed<MediaPlayer>().release() }
+        verify(exactly = 0) { anyConstructed<MediaPlayer>().start() }
+    }
 }

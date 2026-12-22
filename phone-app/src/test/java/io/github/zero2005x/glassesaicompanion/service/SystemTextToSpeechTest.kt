@@ -6,11 +6,16 @@ import android.speech.tts.Voice
 import io.github.zero2005x.glassesaicompanion.data.TtsProvider
 import io.mockk.every
 import io.mockk.verify
+import io.mockk.verifyOrder
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runCurrent
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import java.util.Locale
 
+@OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
 class SystemTextToSpeechTest : TextToSpeechServiceTestBase() {
     @Test
@@ -66,5 +71,55 @@ class SystemTextToSpeechTest : TextToSpeechServiceTestBase() {
         service.shutdown()
         verify(exactly = 1) { engine.stop() }
         verify(exactly = 1) { engine.shutdown() }
+    }
+
+    // ==================== Sentence queue ====================
+
+    private fun useScope(): TestScope = TestScope().also { field("ttsScope", it) }
+
+    @Test
+    fun `queued sentences are added in order and keep the language of the answer`() {
+        val scope = useScope()
+        val queue = service.openQueue()
+        queue.enqueue("你好。")
+        scope.runCurrent()
+        queue.enqueue("OK!")
+        queue.finish()
+        scope.runCurrent()
+
+        verifyOrder {
+            engine.stop()
+            engine.setLanguage(Locale.TRADITIONAL_CHINESE)
+            engine.speak("你好。", TextToSpeech.QUEUE_ADD, null, null)
+            engine.setLanguage(Locale.TRADITIONAL_CHINESE)
+            engine.speak("OK!", TextToSpeech.QUEUE_ADD, null, null)
+        }
+    }
+
+    @Test
+    fun `stopping, cancelling or speaking something else drops the rest of a queue`() {
+        val scope = useScope()
+        val interruptions = listOf<(SpeechQueue) -> Unit>(
+            { service.stopSpeaking() }, { it.cancel() }, { service.speak("other") { } }, { service.openQueue() }
+        )
+        for (interrupt in interruptions) {
+            val queue = service.openQueue()
+            queue.enqueue("stale")
+            interrupt(queue)
+            queue.enqueue("staler")
+            scope.runCurrent()
+        }
+        verify(exactly = 0) { engine.speak(match<CharSequence> { it.startsWith("stale") }, any(), any(), any()) }
+    }
+
+    @Test
+    fun `cancelling a queue that was already replaced leaves the newer one speaking`() {
+        val scope = useScope()
+        val old = service.openQueue()
+        val new = service.openQueue()
+        old.cancel()
+        new.enqueue("current")
+        scope.runCurrent()
+        verify(exactly = 1) { engine.speak("current", TextToSpeech.QUEUE_ADD, null, null) }
     }
 }
