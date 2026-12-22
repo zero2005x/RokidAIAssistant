@@ -47,6 +47,7 @@
     <!-- Pagination -->
     <string name="page_indicator">%1$d / %2$d</string>
     <string name="swipe_for_more">اسحب لأعلى/لأسفل لعرض المزيد</string>
+    <string name="more_marker">المزيد ◂</string>
     <string name="swipe_up_previous">▲ اسحب لأعلى للسابق</string>
     <string name="swipe_down_next">▼ اسحب لأسفل للتالي</string>
     <string name="swipe_left_right_pages">← اسحب لرؤية المزيد من الصفحات →</string>

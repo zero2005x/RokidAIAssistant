@@ -47,6 +47,7 @@
     <!-- Pagination -->
     <string name="page_indicator">%1$d / %2$d</string>
     <string name="swipe_for_more">Desliza arriba/abajo para más</string>
+    <string name="more_marker">más ▸</string>
     <string name="swipe_up_previous">▲ Desliza hacia arriba</string>
     <string name="swipe_down_next">▼ Desliza hacia abajo</string>
     <string name="swipe_left_right_pages">← Desliza para ver más páginas →</string>

@@ -2,6 +2,7 @@
 package io.github.zero2005x.glassesaicompanion.service
 
 import android.util.Log
+import com.example.rokidcommon.protocol.MarkdownCleaner
 import com.example.rokidcommon.protocol.Message
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -71,47 +72,10 @@ object ServiceBridge {
         _sendToGlassesFlow.emit(message)
     }
 
-    // Pre-compiled patterns for cleanMarkdown (compiled once, not per call).
-    // Code blocks are stripped first so emphasis rules cannot mangle their
-    // content, and underscore/asterisk rules require word boundaries so
-    // identifiers like snake_case_names are left intact.
-    private val codeBlockRegex = Regex("```[\\s\\S]*?```")
-    private val inlineCodeRegex = Regex("`(.+?)`")
-    private val boldAsteriskRegex = Regex("\\*\\*(.+?)\\*\\*")
-    private val italicAsteriskRegex = Regex("(?<![\\w*])\\*(.+?)\\*(?![\\w*])")
-    private val boldUnderscoreRegex = Regex("(?<![\\w])__(.+?)__(?![\\w])")
-    private val italicUnderscoreRegex = Regex("(?<![\\w])_(.+?)_(?![\\w])")
-    private val headerRegex = Regex("^#{1,6}\\s*", RegexOption.MULTILINE)
-    private val linkRegex = Regex("\\[(.+?)]\\([^)]+\\)")
-    private val bulletRegex = Regex("^[\\-*+]\\s+", RegexOption.MULTILINE)
-    private val numberedListRegex = Regex("^\\d+\\.\\s+", RegexOption.MULTILINE)
-    private val extraNewlinesRegex = Regex("\\n{3,}")
-
     /**
      * Clean markdown formatting for better display on glasses
      */
-    fun cleanMarkdown(text: String): String {
-        return text
-            // Remove code blocks / inline code first
-            .replace(codeBlockRegex, "")
-            .replace(inlineCodeRegex, "$1")
-            // Remove bold/italic markers
-            .replace(boldAsteriskRegex, "$1")      // **bold**
-            .replace(italicAsteriskRegex, "$1")    // *italic*
-            .replace(boldUnderscoreRegex, "$1")    // __bold__
-            .replace(italicUnderscoreRegex, "$1")  // _italic_
-            // Remove headers
-            .replace(headerRegex, "")
-            // Remove links but keep text
-            .replace(linkRegex, "$1")
-            // Remove bullet points
-            .replace(bulletRegex, "• ")
-            // Remove numbered lists formatting
-            .replace(numberedListRegex, "")
-            // Clean up extra whitespace
-            .replace(extraNewlinesRegex, "\n\n")
-            .trim()
-    }
+    fun cleanMarkdown(text: String): String = MarkdownCleaner.clean(text)
 
     // Capture photo request from UI
     private val _capturePhotoFlow = MutableSharedFlow<Unit>(

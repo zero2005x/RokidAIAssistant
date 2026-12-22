@@ -15,7 +15,9 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.rokidcommon.Constants
+import com.example.rokidcommon.protocol.AiStreamPayload
 import com.example.rokidcommon.protocol.ConnectionState
+import com.example.rokidcommon.protocol.MarkdownCleaner
 import com.example.rokidcommon.protocol.Message
 import com.example.rokidcommon.protocol.MessageType
 import com.example.rokidcommon.protocol.GlassesDisplayConfig
@@ -50,6 +52,10 @@ data class GlassesUiState(
     val currentPage: Int = 0,
     val totalPages: Int = 1,
     val isPaginated: Boolean = false,
+    // More of the answer is still arriving
+    val isStreaming: Boolean = false,
+    // The answer on screen grew line by line, so it is anchored to the top instead of centred
+    val isStreamedAnswer: Boolean = false,
     // Bluetooth related
     val bluetoothState: BluetoothClientState = BluetoothClientState.DISCONNECTED,
     val connectedDeviceName: String? = null,
@@ -98,6 +104,17 @@ class GlassesViewModel(
     private var responsePages: List<String> = emptyList()
     private var measuredPagination: ((String) -> List<String>)? = null
 
+    /** An answer that is arriving as [MessageType.AI_STREAM_DELTA]s. */
+    private class AnswerStream(val id: String) {
+        val raw = StringBuilder()
+        var nextSeq = 0
+        var shown = false
+    }
+
+    private var answerStream: AnswerStream? = null
+    // The wearer moved on from this stream; whatever else it sends is not shown.
+    private var dismissedStreamId: String? = null
+
     /** The renderer reports its actual remaining size after status and hint rows are laid out. */
     fun updateTextLayout(paginate: (String) -> List<String>) {
         measuredPagination = paginate
@@ -105,14 +122,30 @@ class GlassesViewModel(
             _uiState.value.displayText !in responsePages) return
         val oldOffset = responsePages.take(_uiState.value.currentPage).sumOf { it.length }
         responsePages = paginate(fullAiResponse)
-        var offset = 0
-        val page = responsePages.indexOfFirst { part ->
-            offset += part.length
-            offset > oldOffset
-        }.coerceAtLeast(0)
+        val page = pageAt(oldOffset)
         _uiState.update { it.copy(currentPage = page, totalPages = responsePages.size,
             isPaginated = responsePages.size > 1, displayText = responsePages[page],
-            hintText = context.getString(if (responsePages.size > 1) R.string.swipe_for_more else R.string.tap_continue)) }
+            hintText = pageHint(page, it.isStreaming)) }
+    }
+
+    /** The page that contains the character at [offset], or the last page if the text is shorter. */
+    private fun pageAt(offset: Int): Int {
+        var end = 0
+        val page = responsePages.indexOfFirst { part ->
+            end += part.length
+            end > offset
+        }
+        return if (page >= 0) page else responsePages.lastIndex
+    }
+
+    private fun pageHint(page: Int, streaming: Boolean): String {
+        val hasMore = page < responsePages.lastIndex
+        return context.getString(when {
+            streaming && hasMore -> R.string.more_marker
+            streaming -> R.string.ai_thinking
+            hasMore -> R.string.swipe_for_more
+            else -> R.string.tap_continue
+        })
     }
     
     private var audioRecord: AudioRecord? = null
@@ -260,7 +293,7 @@ class GlassesViewModel(
                         BluetoothClientState.CONNECTED -> context.getString(R.string.tap_touchpad_start)
                     }
                 ) }
-                if (state == BluetoothClientState.CONNECTED) sendDisplayMetrics()
+                if (state == BluetoothClientState.CONNECTED) sendDisplayMetrics() else discardPartialAnswer()
             }
         }
         
@@ -320,6 +353,7 @@ class GlassesViewModel(
         
         // Clear audio buffer and reset pagination
         synchronized(audioBuffer) { audioBuffer.reset() }
+        dismissAnswerStream()
         resetPagination()
         
         _uiState.update { it.copy(
@@ -591,13 +625,11 @@ class GlassesViewModel(
             }
 
             MessageType.AI_STREAM_DELTA -> {
-                // Live page-1 incremental rendering is added in #37; final cleaned text arrives on AI_STREAM_END.
+                AiStreamPayload.fromJson(message.payload)?.let { handleStreamDelta(it) }
             }
 
             MessageType.AI_STREAM_END -> {
-                com.example.rokidcommon.protocol.AiStreamPayload.fromJson(message.payload)?.let { stream ->
-                    handleAiResponseText(Message.aiResponseText(stream.text))
-                }
+                AiStreamPayload.fromJson(message.payload)?.let { handleStreamEnd(it) }
             }
             
             MessageType.AI_RESPONSE_TTS -> {
@@ -608,6 +640,8 @@ class GlassesViewModel(
             }
             
             MessageType.AI_ERROR -> {
+                // A failed answer is not an answer: none of it stays readable (ADR 0006).
+                discardPartialAnswer()
                 _uiState.update { it.copy(
                     isProcessing = false,
                     displayText = context.getString(R.string.error_prefix, message.payload ?: ""),
@@ -694,6 +728,7 @@ class GlassesViewModel(
                 ) }
                 
                 // Display the analysis result (with pagination)
+                answerStream = null
                 fullAiResponse = analysisText
                 responsePages = paginateText(analysisText)
                 val isPaginated = responsePages.size > 1
@@ -707,7 +742,9 @@ class GlassesViewModel(
                     hintText = hintText,
                     currentPage = 0,
                     totalPages = responsePages.size,
-                    isPaginated = isPaginated
+                    isPaginated = isPaginated,
+                    isStreaming = false,
+                    isStreamedAnswer = false
                 ) }
             }
             
@@ -745,6 +782,8 @@ class GlassesViewModel(
      */
     private fun handleAiResponseText(message: Message) {
         val responseText = message.payload ?: ""
+        // A whole answer replaces a partial one; that one comes back complete with its end marker.
+        answerStream = null
         fullAiResponse = responseText
         responsePages = paginateText(responseText)
         
@@ -763,10 +802,109 @@ class GlassesViewModel(
             hintText = hintText,
             currentPage = 0,
             totalPages = responsePages.size,
-            isPaginated = isPaginated
+            isPaginated = isPaginated,
+            isStreaming = false,
+            isStreamedAnswer = false
         ) }
     }
-    
+
+    /**
+     * Adds a streamed chunk to the answer. The wearer stays on the page they are reading, and that
+     * page only changes while it is the one being filled.
+     */
+    private fun handleStreamDelta(delta: AiStreamPayload) {
+        if (isStreamDismissed(delta)) return
+        if (delta.seq == 0 && answerStream?.id != delta.streamId) {
+            resetPagination()
+            answerStream = AnswerStream(delta.streamId)
+        }
+        // After a missing chunk the text would have a hole; the end marker carries all of it.
+        val stream = answerStream?.takeIf { it.id == delta.streamId && it.nextSeq == delta.seq } ?: return
+        stream.nextSeq++
+        stream.raw.append(delta.text)
+
+        val text = MarkdownCleaner.cleanPartial(stream.raw.toString())
+        if (text.isEmpty() || _uiState.value.isCapturingPhoto) return
+        // Something else took over the screen: leave it there until the answer is complete.
+        if (stream.shown && !isAnswerOnScreen()) return
+
+        responsePages = paginateGrowing(text)
+        fullAiResponse = text
+        stream.shown = true
+        val page = _uiState.value.currentPage.coerceAtMost(responsePages.lastIndex)
+        _uiState.update { it.copy(
+            isProcessing = false,
+            isStreaming = true,
+            isStreamedAnswer = true,
+            displayText = responsePages[page],
+            hintText = pageHint(page, streaming = true),
+            currentPage = page,
+            totalPages = responsePages.size,
+            isPaginated = responsePages.size > 1
+        ) }
+    }
+
+    /** Replaces the streamed text with the complete answer, keeping the reading position. */
+    private fun handleStreamEnd(end: AiStreamPayload) {
+        if (isStreamDismissed(end)) return
+        val stream = answerStream
+        if (stream?.id != end.streamId || !stream.shown || !isAnswerOnScreen()) {
+            handleAiResponseText(Message.aiResponseText(end.text))
+            return
+        }
+        answerStream = null
+        val offset = responsePages.take(_uiState.value.currentPage).sumOf { it.length }
+        fullAiResponse = end.text
+        responsePages = paginateText(end.text)
+        val page = pageAt(offset)
+        _uiState.update { it.copy(
+            isStreaming = false,
+            aiResponse = end.text,
+            displayText = responsePages[page],
+            // The marker stays until the wearer swipes: a longer hint could wrap and reflow the page.
+            hintText = if (page < responsePages.lastIndex) context.getString(R.string.more_marker)
+                else pageHint(page, streaming = false),
+            currentPage = page,
+            totalPages = responsePages.size,
+            isPaginated = responsePages.size > 1
+        ) }
+    }
+
+    private fun isStreamDismissed(chunk: AiStreamPayload): Boolean {
+        // An answer to the previous question must not cover up the recording of the next one.
+        if (_uiState.value.isListening) dismissedStreamId = chunk.streamId
+        return chunk.streamId == dismissedStreamId
+    }
+
+    private fun isAnswerOnScreen(): Boolean = _uiState.value.let {
+        !it.isProcessing && it.displayText == responsePages.getOrNull(it.currentPage)
+    }
+
+    /** The wearer moved on: the rest of the answer that is still arriving is ignored. */
+    private fun dismissAnswerStream() {
+        answerStream?.let { dismissedStreamId = it.id }
+        answerStream = null
+    }
+
+    /** The answer will not be completed, so the part that arrived is removed. */
+    private fun discardPartialAnswer() {
+        if (answerStream == null) return
+        answerStream = null
+        resetPagination()
+    }
+
+    /**
+     * Paginates text that only grows at its end. Full pages are settled and kept as they are, so
+     * they cannot flicker and are not measured again for every chunk.
+     */
+    private fun paginateGrowing(text: String): List<String> {
+        val settled = responsePages.dropLast(1)
+        val settledText = settled.joinToString("")
+        if (settled.isEmpty() || !text.startsWith(settledText)) return paginateText(text)
+        val rest = text.substring(settledText.length)
+        return if (rest.isEmpty()) settled else settled + paginateText(rest)
+    }
+
     private fun playAudio(audioData: ByteArray) {
         // TODO: Use AudioTrack to play audio
         Log.d(TAG, "Playing audio: ${audioData.size} bytes")
@@ -809,12 +947,10 @@ class GlassesViewModel(
         val currentState = _uiState.value
         if (currentState.isPaginated && currentState.currentPage < currentState.totalPages - 1) {
             val newPage = currentState.currentPage + 1
-            val isLastPage = newPage == currentState.totalPages - 1
             _uiState.update { it.copy(
                 currentPage = newPage,
                 displayText = responsePages.getOrElse(newPage) { "" },
-                hintText = if (isLastPage) context.getString(R.string.tap_continue) 
-                          else context.getString(R.string.swipe_for_more)
+                hintText = pageHint(newPage, it.isStreaming)
             ) }
         }
     }
@@ -829,7 +965,7 @@ class GlassesViewModel(
             _uiState.update { it.copy(
                 currentPage = newPage,
                 displayText = responsePages.getOrElse(newPage) { "" },
-                hintText = context.getString(R.string.swipe_for_more)
+                hintText = pageHint(newPage, it.isStreaming)
             ) }
         }
     }
@@ -838,6 +974,7 @@ class GlassesViewModel(
      * Dismiss pagination and return to normal state
      */
     fun dismissPagination() {
+        dismissAnswerStream()
         resetPagination()
         _uiState.update { it.copy(
             displayText = context.getString(R.string.tap_touchpad_start),
@@ -854,7 +991,9 @@ class GlassesViewModel(
         _uiState.update { it.copy(
             currentPage = 0,
             totalPages = 1,
-            isPaginated = false
+            isPaginated = false,
+            isStreaming = false,
+            isStreamedAnswer = false
         ) }
     }
 
